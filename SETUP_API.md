@@ -54,6 +54,14 @@ curl -H "Authorization: Bearer <your key>" https://<project-ref>.supabase.co/fun
 | GET | `/loans` | Money lent out and whether it is settled |
 | POST | `/loans` | `{borrower, amount, date_lent?, notes?, remind_every_days?, deduct?, link_transaction_id?}` or `{items: [...]}` (max 50) |
 | PATCH | `/loans/<id>` | `{is_settled: true, settled_at?}` marks paid, `{is_settled: false}` undoes it; also `borrower`, `amount`, `date_lent`, `notes`, `remind_every_days` |
+| PATCH | `/transactions/<id>` | Edit `{amount?, category?, date?, notes?}`; only the fields sent change. Returns `{before, after}` |
+| PATCH | `/categories/<name>` | `{name}` renames a custom category; its transactions and budget row follow. Built-in categories cannot be renamed, an existing name gives `409` |
+| POST | `/bills` | `{name, due_day, amount?, remind_days_before?, notes?, is_active?}` or `{items: [...]}` (max 50) |
+| PATCH | `/bills/<id>` | `{name?, due_day?, amount?, remind_days_before?, notes?, is_active?}` (`amount: null` clears it). Returns `{before, after}` |
+
+**Nothing can be deleted through the API.** There is no DELETE endpoint (any
+DELETE request gets `405`). Edits return the old values so they can be undone
+by sending them back.
 
 Notes:
 
@@ -63,6 +71,15 @@ Notes:
   as income, the rest as expenses.
 - Entries added through the API get `(via <key name>)` at the end of their
   notes so they are easy to spot in the app.
+- Transactions edited through the API get `(edited via <key name>)` at the end
+  of their notes (replaced, not stacked, on repeat edits). Loan and carryover
+  entries cannot be edited here (`409`); use `PATCH /loans/<id>`.
+- Changing a transaction's category to one of the other kind (income vs
+  expense) moves its amount to the right column.
+- Categories are stored by name, so a rename also updates that name on the
+  user's transactions and budget row. Only custom categories can be renamed
+  (the name is looked up case-insensitively); type cannot be changed.
+- Bills added through the API get `(via <key name>)` in their notes.
 - A batch is all-or-nothing: if one item is invalid, none are saved.
 - Loans work like the Loans page. With `deduct` on (the default), adding a
   loan records a Loan expense on the date lent, marking it paid adds the amount

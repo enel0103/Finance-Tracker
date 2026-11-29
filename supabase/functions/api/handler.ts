@@ -37,7 +37,12 @@ const ENDPOINTS = [
   'GET  /bills                           -> recurring bills and days until due',
   'GET  /loans                           -> money lent out and whether it is settled',
   'POST /loans        {borrower, amount, date_lent?, notes?, remind_every_days?, deduct?, link_transaction_id?}  or  {items: [ ... ]} (max 50)',
-  'PATCH /loans/<id>  {is_settled: true, settled_at?} to mark paid, {is_settled: false} to undo; also borrower, amount, date_lent, notes, remind_every_days'
+  'PATCH /loans/<id>  {is_settled: true, settled_at?} to mark paid, {is_settled: false} to undo; also borrower, amount, date_lent, notes, remind_every_days',
+  'PATCH /transactions/<id>  {amount?, category?, date?, notes?} -> {before, after}; only the fields you send change',
+  'PATCH /categories/<name>  {name} -> rename a custom category; its transactions and budget follow. Built-in categories cannot be renamed',
+  'POST /bills        {name, due_day, amount?, remind_days_before?, notes?, is_active?}  or  {items: [ ... ]} (max 50)',
+  'PATCH /bills/<id>  {name?, due_day?, amount? (null clears), remind_days_before?, notes?, is_active?} -> {before, after}',
+  'NOTHING CAN BE DELETED through this API: there is no DELETE endpoint. Edits return before and after so they can be undone by sending the old values back.'
 ]
 
 class ApiError extends Error {
@@ -312,6 +317,113 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
   return { saved: saved.length, transactions: saved.map(publicTx) }
 }
 
+const TX_EDIT_FIELDS = ['amount', 'category', 'date', 'notes']
+const EDITED_TAG_RE = /\s*\(edited via [^)]*\)\s*$/
+
+// Edit one transaction, as the Transactions page's edit form does (date,
+// category, amount, notes). Only the fields sent change. Switching to a
+// category of the other kind moves the amount between income and expense.
+// Rows tied to loans or carryovers are left to their own screens.
+async function patchTransaction(db: any, userId: string, keyName: string, id: string, body: any) {
+  const unknown = Object.keys(body).filter((k) => !TX_EDIT_FIELDS.includes(k))
+  if (unknown.length) throw new ApiError(400, `Cannot change ${unknown.join(', ')}. Allowed: ${TX_EDIT_FIELDS.join(', ')}.`)
+  if (!TX_EDIT_FIELDS.some((k) => body[k] !== undefined)) {
+    throw new ApiError(400, `Nothing to change. Send at least one of: ${TX_EDIT_FIELDS.join(', ')}.`)
+  }
+  const before = unwrap(await db.from('transactions').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
+  if (!before) throw new ApiError(404, `No transaction with id ${id}.`)
+  if (SYSTEM_CATEGORIES.includes(before.category)) {
+    throw new ApiError(409, `This is a "${before.category}" entry, managed by the app (loans / carryover), so it cannot be edited here.` +
+      (before.category === LOAN_CATEGORY ? ' Use PATCH /loans/<id> instead.' : ''))
+  }
+
+  const cats = await loadCategories(db, userId)
+  const category = body.category !== undefined ? resolveCategory(cats, body.category) : null
+  const isIncome = category ? category.isIncome : Number(before.income) > 0
+  const amount = body.amount !== undefined
+    ? parseAmount(body.amount)
+    : round2(Number(before.income) > 0 ? before.income : before.expense)
+  if (body.date !== undefined && !isValidDate(body.date)) {
+    throw new ApiError(400, `date must look like YYYY-MM-DD, got "${body.date}"`)
+  }
+  // Mark the row as edited by this key, once: an earlier edit tag is replaced.
+  const base = body.notes !== undefined ? String(body.notes ?? '') : String(before.notes ?? '')
+  const text = base.replace(EDITED_TAG_RE, '').trim().slice(0, MAX_NOTES)
+  const tag = `(edited via ${keyName})`
+
+  const update = {
+    date: body.date ?? before.date,
+    category: category ? category.name : before.category,
+    income: isIncome ? amount : 0,
+    expense: isIncome ? 0 : amount,
+    notes: text ? `${text} ${tag}` : tag
+  }
+  unwrap(await db.from('transactions').update(update).eq('id', id).eq('user_id', userId))
+  const after = unwrap(await db.from('transactions').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
+  return { before: publicTx(before), after: publicTx(after) }
+}
+
+// Rename a custom category. Transactions and budget rows store the category
+// NAME as text, so both are renamed too or they would be orphaned. The app has
+// no rename of its own; this follows the same storage (settings JSON list).
+// Built-in categories are hard-coded in the app and cannot be renamed.
+async function patchCategory(db: any, userId: string, oldName: string, body: any) {
+  const unknown = Object.keys(body).filter((k) => k !== 'name')
+  if (unknown.length) throw new ApiError(400, `Cannot change ${unknown.join(', ')}. Only name can be changed; a category's type is fixed.`)
+  const name = String(body.name ?? '').trim()
+  if (!name || name.length > 32) throw new ApiError(400, 'name is required (max 32 characters).')
+
+  const cats = await loadCategories(db, userId)
+  const wanted = oldName.trim().toLowerCase()
+  const current = cats.custom.find((c) => String(c.name).toLowerCase() === wanted)
+  if (!current) {
+    const builtIn = [...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES, ...SYSTEM_CATEGORIES].some((c) => c.toLowerCase() === wanted)
+    if (builtIn) throw new ApiError(400, `"${oldName}" is a built-in category and cannot be renamed.`)
+    throw new ApiError(404, `No custom category named "${oldName}".`)
+  }
+  const taken = [
+    ...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES, ...SYSTEM_CATEGORIES,
+    ...cats.custom.filter((c) => c !== current).map((c) => c.name)
+  ]
+  if (taken.some((c) => c.toLowerCase() === name.toLowerCase())) {
+    throw new ApiError(409, `A category named "${name}" already exists.`)
+  }
+  if (name === current.name) {
+    return { before: { name: current.name, type: current.type }, after: { name: current.name, type: current.type }, updated: { transactions: 0, budget: 0 } }
+  }
+  // budget has one row per (user, category): refuse if one already sits on the new name.
+  const clash = unwrap(await db.from('budget').select('category').eq('user_id', userId).eq('category', name))
+  if ((clash as any[]).length) throw new ApiError(409, `A budget row for "${name}" already exists.`)
+
+  const oldReal = current.name
+  const saveList = async (list: any[]) =>
+    unwrap(await db.from('settings').upsert(
+      { key: 'custom_categories', value: JSON.stringify(list), user_id: userId },
+      { onConflict: 'user_id,key' }
+    ))
+  const rename = async (table: string, from: string, to: string) =>
+    unwrap(await db.from(table).update({ category: to }).eq('user_id', userId).eq('category', from).select('category')) as any[]
+
+  await saveList(cats.custom.map((c) => (c === current ? { ...c, name } : c)))
+  try {
+    const tx = await rename('transactions', oldReal, name)
+    const bud = await rename('budget', oldReal, name)
+    return {
+      before: { name: oldReal, type: current.type },
+      after: { name, type: current.type },
+      updated: { transactions: tx.length, budget: bud.length }
+    }
+  } catch (e) {
+    // Best effort to put everything back so nothing is left half renamed.
+    // (Nothing else can legitimately hold the new name: it was checked free.)
+    for (const t of ['transactions', 'budget']) {
+      await db.from(t).update({ category: oldReal }).eq('user_id', userId).eq('category', name)
+    }
+    await saveList(cats.custom)
+    throw e
+  }
+}
+
 async function getSummary(db: any, userId: string, q: URLSearchParams) {
   const { month, start, end } = monthBounds(q.get('month'))
   const t = totalsOf(await monthTransactions(db, userId, start, end))
@@ -402,25 +514,110 @@ async function putBudget(db: any, userId: string, body: any) {
   return { updated: rows.map((r) => ({ category: r.category, amount: r.amount })) }
 }
 
-async function getBills(db: any, userId: string) {
-  const rows = unwrap(await db.from('bills').select('*').eq('user_id', userId).order('due_day', { ascending: true })) as any[]
+function publicBill(b: any) {
   const [y, m, d] = todayISO().split('-').map(Number)
   const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate()
+  // A due day past the end of a short month falls on its last day.
+  const due = Math.min(b.due_day, daysInMonth)
   return {
-    bills: rows.map((b) => {
-      // A due day past the end of a short month falls on its last day.
-      const due = Math.min(b.due_day, daysInMonth)
-      return {
-        id: b.id,
-        name: b.name,
-        amount: b.amount == null ? null : round2(b.amount),
-        due_day: b.due_day,
-        days_until_due: due >= d ? due - d : daysInMonth - d + b.due_day,
-        is_active: b.is_active,
-        notes: b.notes || null
-      }
-    })
+    id: b.id,
+    name: b.name,
+    amount: b.amount == null ? null : round2(b.amount),
+    due_day: b.due_day,
+    remind_days_before: b.remind_days_before,
+    days_until_due: due >= d ? due - d : daysInMonth - d + b.due_day,
+    is_active: b.is_active,
+    notes: b.notes || null
   }
+}
+
+async function getBills(db: any, userId: string) {
+  const rows = unwrap(await db.from('bills').select('*').eq('user_id', userId).order('due_day', { ascending: true })) as any[]
+  return { bills: rows.map(publicBill) }
+}
+
+const MAX_BILL_NAME = 60
+const MAX_BILL_NOTES = 200
+const BILL_FIELDS = ['name', 'amount', 'due_day', 'remind_days_before', 'notes', 'is_active']
+
+function parseBillName(v: unknown): string {
+  const s = String(v ?? '').trim()
+  if (!s || s.length > MAX_BILL_NAME) throw new ApiError(400, `name is required (max ${MAX_BILL_NAME} characters).`)
+  return s
+}
+
+function parseDueDay(v: unknown): number {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 31) {
+    throw new ApiError(400, `due_day must be a whole number from 1 to 31, got "${v}"`)
+  }
+  return n
+}
+
+function parseRemindBefore(v: unknown): number {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 30) {
+    throw new ApiError(400, `remind_days_before must be a whole number from 1 to 30, got "${v}"`)
+  }
+  return n
+}
+
+// A bill's amount may be left empty (varies month to month); null clears it.
+function parseBillAmount(v: unknown): number | null {
+  return v == null || v === '' ? null : parseAmount(v, true)
+}
+
+function parseBool(v: unknown, field: string): boolean {
+  if (typeof v !== 'boolean') throw new ApiError(400, `${field} must be true or false.`)
+  return v
+}
+
+async function postBills(db: any, userId: string, keyName: string, body: any) {
+  const items = itemsOf(body)
+  const rows = items.map((item, i) => {
+    try {
+      if (!item || typeof item !== 'object') throw new ApiError(400, 'each item must be an object.')
+      const unknown = Object.keys(item).filter((k) => !BILL_FIELDS.includes(k))
+      if (unknown.length) throw new ApiError(400, `Unknown field ${unknown.join(', ')}. Allowed: ${BILL_FIELDS.join(', ')}.`)
+      if (item.due_day === undefined) throw new ApiError(400, 'due_day is required (1 to 31).')
+      const notes = String(item.notes ?? '').trim().slice(0, MAX_BILL_NOTES)
+      return {
+        user_id: userId,
+        name: parseBillName(item.name),
+        amount: parseBillAmount(item.amount),
+        due_day: parseDueDay(item.due_day),
+        remind_days_before: item.remind_days_before === undefined ? 3 : parseRemindBefore(item.remind_days_before),
+        notes: tagged(notes, keyName),
+        is_active: item.is_active === undefined ? true : parseBool(item.is_active, 'is_active')
+      }
+    } catch (e) {
+      if (e instanceof ApiError && items.length > 1) throw new ApiError(e.status, `Item ${i + 1}: ${e.message}`)
+      throw e
+    }
+  })
+  const saved = unwrap(await db.from('bills').insert(rows).select()) as any[]
+  return { saved: saved.length, bills: saved.map(publicBill) }
+}
+
+async function patchBill(db: any, userId: string, keyName: string, id: string, body: any) {
+  const unknown = Object.keys(body).filter((k) => !BILL_FIELDS.includes(k))
+  if (unknown.length) throw new ApiError(400, `Cannot change ${unknown.join(', ')}. Allowed: ${BILL_FIELDS.join(', ')}.`)
+  const update: Record<string, unknown> = {}
+  if (body.name !== undefined) update.name = parseBillName(body.name)
+  if (body.amount !== undefined) update.amount = parseBillAmount(body.amount)
+  if (body.due_day !== undefined) update.due_day = parseDueDay(body.due_day)
+  if (body.remind_days_before !== undefined) update.remind_days_before = parseRemindBefore(body.remind_days_before)
+  if (body.is_active !== undefined) update.is_active = parseBool(body.is_active, 'is_active')
+  if (body.notes !== undefined) {
+    update.notes = tagged(String(body.notes ?? '').trim().slice(0, MAX_BILL_NOTES), keyName)
+  }
+  if (!Object.keys(update).length) throw new ApiError(400, `Nothing to change. Send at least one of: ${BILL_FIELDS.join(', ')}.`)
+
+  const before = unwrap(await db.from('bills').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
+  if (!before) throw new ApiError(404, `No bill with id ${id}.`)
+  unwrap(await db.from('bills').update(update).eq('id', id).eq('user_id', userId))
+  const after = unwrap(await db.from('bills').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
+  return { before: publicBill(before), after: publicBill(after) }
 }
 
 const publicLoan = (l: any) => ({
@@ -674,6 +871,28 @@ export async function handle(req: Request, db: any): Promise<Response> {
     const { userId, keyName } = await authenticate(req, db)
     const q = url.searchParams
 
+    // Nothing can be deleted through the API.
+    if (method === 'DELETE') {
+      throw new ApiError(405, 'DELETE is not supported: nothing can be deleted through this API.')
+    }
+
+    const txId = /^\/transactions\/([^/]+)$/.exec(route)?.[1]
+    if (txId && method === 'PATCH') {
+      if (!UUID_RE.test(txId)) throw new ApiError(404, `No transaction with id ${txId}.`)
+      return json(await patchTransaction(db, userId, keyName, txId, await readBody(req)))
+    }
+    const billId = /^\/bills\/([^/]+)$/.exec(route)?.[1]
+    if (billId && method === 'PATCH') {
+      if (!UUID_RE.test(billId)) throw new ApiError(404, `No bill with id ${billId}.`)
+      return json(await patchBill(db, userId, keyName, billId, await readBody(req)))
+    }
+    const catName = /^\/categories\/([^/]+)$/.exec(route)?.[1]
+    if (catName && method === 'PATCH') {
+      let decoded: string
+      try { decoded = decodeURIComponent(catName) } catch { throw new ApiError(400, 'Category name in the path is not valid.') }
+      return json(await patchCategory(db, userId, decoded, await readBody(req)))
+    }
+
     const loanId = /^\/loans\/([^/]+)$/.exec(route)?.[1]
     if (loanId && method === 'PATCH') {
       if (!UUID_RE.test(loanId)) throw new ApiError(404, `No loan with id ${loanId}.`)
@@ -693,6 +912,7 @@ export async function handle(req: Request, db: any): Promise<Response> {
       case 'GET /budget': return json(await getBudget(db, userId, q))
       case 'PUT /budget': return json(await putBudget(db, userId, await readBody(req)))
       case 'GET /bills': return json(await getBills(db, userId))
+      case 'POST /bills': return json(await postBills(db, userId, keyName, await readBody(req)), 201)
       case 'GET /loans': return json(await getLoans(db, userId))
       case 'POST /loans': return json(await postLoans(db, userId, keyName, await readBody(req)), 201)
     }
