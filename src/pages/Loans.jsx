@@ -6,11 +6,45 @@ import {
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { formatPeso, todayISO } from '../lib/utils.js'
+import { fetchWallets, lastWalletId } from '../lib/ledger.js'
 import { isPushSupported, getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
 
 const REMIND_PRESETS = [3, 7, 10, 14, 30]
 const LOAN_CATEGORY = 'Loan'
+
+function loanTxMoney(amount, accountId) {
+  return {
+    account_id: accountId || null,
+    currency: 'PHP',
+    original_amount: amount,
+    fx_rate: 1,
+  }
+}
+
+function defaultPhpWalletId(phpWallets) {
+  const last = lastWalletId()
+  if (last && phpWallets.some((w) => w.id === last)) return last
+  const named = phpWallets.find((w) => w.name === 'Maya' || w.name === 'Cash')
+  if (named) return named.id
+  return phpWallets[0]?.id || ''
+}
+
+function phpWalletChoices(phpWallets, allWallets, selectedId) {
+  const list = [...(phpWallets || [])]
+  if (selectedId && !list.some((w) => w.id === selectedId)) {
+    const extra = (allWallets || []).find((w) => w.id === selectedId && w.currency === 'PHP')
+    if (extra) list.push(extra)
+  }
+  return list
+}
+
+function defaultRepayWalletId(choices, loan) {
+  const gcash = choices.find((w) => w.name === 'GCash')
+  if (gcash) return gcash.id
+  if (loan.account_id && choices.some((w) => w.id === loan.account_id)) return loan.account_id
+  return choices[0]?.id || ''
+}
 
 function daysSince(dateStr) {
   const lent = new Date(dateStr + 'T00:00:00')
@@ -29,7 +63,7 @@ function LoanStatusBadge({ dateLent, remindEveryDays }) {
   return <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{days}d ago</span>
 }
 
-function LoanForm({ initial, onSave, onCancel }) {
+function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCancel }) {
   const [borrower, setBorrower] = useState(initial?.borrower || '')
   const [amount, setAmount] = useState(initial?.amount ?? '')
   const [dateLent, setDateLent] = useState(initial?.date_lent || todayISO())
@@ -40,14 +74,25 @@ function LoanForm({ initial, onSave, onCancel }) {
   )
   const [notes, setNotes] = useState(initial?.notes || '')
   const [deduct, setDeduct] = useState(initial?.deduct ?? true)
+  const [accountId, setAccountId] = useState(initial?.account_id || '')
   const [saving, setSaving] = useState(false)
   const isEditing = !!initial
+  const walletChoices = phpWalletChoices(phpWallets, allWallets, accountId || initial?.account_id)
+
+  useEffect(() => {
+    if (!deduct || accountId || !walletChoices.length) return
+    const preferred = initial?.account_id && walletChoices.some((w) => w.id === initial.account_id)
+      ? initial.account_id
+      : defaultPhpWalletId(walletChoices)
+    if (preferred) setAccountId(preferred)
+  }, [deduct, accountId, walletChoices, initial])
 
   const effectiveDays = useCustom ? (Number(customDays) || remindDays) : remindDays
 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (useCustom && (!Number(customDays) || Number(customDays) < 1)) return
+    if (deduct && !walletsReady) return
     setSaving(true)
     await onSave({
       borrower: borrower.trim(),
@@ -56,6 +101,7 @@ function LoanForm({ initial, onSave, onCancel }) {
       remind_every_days: effectiveDays,
       notes: notes.trim() || null,
       deduct,
+      account_id: deduct ? (accountId || null) : null,
     })
     setSaving(false)
   }
@@ -168,11 +214,27 @@ function LoanForm({ initial, onSave, onCancel }) {
         </span>
       </label>
 
+      {deduct && !initial?.is_settled && walletChoices.length > 0 && (
+        <div>
+          <label className="label">Wallet</label>
+          <select
+            className="input"
+            value={accountId}
+            onChange={(e) => setAccountId(e.target.value)}
+            required
+          >
+            {walletChoices.map((w) => (
+              <option key={w.id} value={w.id}>{w.name}</option>
+            ))}
+          </select>
+        </div>
+      )}
+
       <div className="flex gap-2 justify-end">
         <button type="button" onClick={onCancel} className="btn-ghost">
           <X className="w-4 h-4" /> Cancel
         </button>
-        <button type="submit" disabled={saving} className="btn-primary">
+        <button type="submit" disabled={saving || (deduct && !initial?.is_settled && !walletsReady)} className="btn-primary">
           <Check className="w-4 h-4" /> {saving ? 'Saving…' : 'Save'}
         </button>
       </div>
@@ -185,6 +247,10 @@ export default function Loans() {
   const { confirm, notify } = useConfirm()
   const [loans, setLoans] = useState([])
   const [loading, setLoading] = useState(true)
+  const [wallets, setWallets] = useState([])
+  const [walletsReady, setWalletsReady] = useState(false)
+  const [settleLoanId, setSettleLoanId] = useState(null)
+  const [settleAccountId, setSettleAccountId] = useState('')
   const [showAdd, setShowAdd] = useState(false)
   const [editingId, setEditingId] = useState(null)
   const [showSettled, setShowSettled] = useState(false)
@@ -212,6 +278,18 @@ export default function Loans() {
     checkPushStatus()
   }, [loadLoans, checkPushStatus])
 
+  useEffect(() => {
+    let cancelled = false
+    fetchWallets(user.id, { includeInactive: true })
+      .then((list) => { if (!cancelled) setWallets(list || []) })
+      .catch(() => { if (!cancelled) setWallets([]) })
+      .finally(() => { if (!cancelled) setWalletsReady(true) })
+    return () => { cancelled = true }
+  }, [user.id])
+
+  const phpWallets = wallets.filter((w) => w.is_active && w.currency === 'PHP')
+  const walletName = (id) => (id ? wallets.find((w) => w.id === id)?.name || '' : '')
+
   const addLoan = async (fields) => {
     let lend_tx_id = null
     // If deducting, record a Loan expense on the date lent first.
@@ -225,6 +303,7 @@ export default function Loans() {
           expense: fields.amount,
           notes: `Lent to ${fields.borrower}${fields.notes ? ` — ${fields.notes}` : ''}`,
           user_id: user.id,
+          ...loanTxMoney(fields.amount, fields.account_id),
         })
         .select('id')
         .single()
@@ -258,7 +337,7 @@ export default function Loans() {
         // OFF -> ON: create the Loan expense now.
         const { data: tx, error: txErr } = await supabase
           .from('transactions')
-          .insert({ date: fields.date_lent, category: LOAN_CATEGORY, income: 0, expense: fields.amount, notes: lendNote, user_id: user.id })
+          .insert({ date: fields.date_lent, category: LOAN_CATEGORY, income: 0, expense: fields.amount, notes: lendNote, user_id: user.id, ...loanTxMoney(fields.amount, fields.account_id) })
           .select('id').single()
         if (txErr) { await notify({ title: 'Something went wrong', message: 'Failed to record loan expense: ' + txErr.message, tone: 'danger' }); return }
         lend_tx_id = tx.id
@@ -269,7 +348,15 @@ export default function Loans() {
       } else if (wasDeducting && nowDeducting && loan.lend_tx_id) {
         // Still deducting: keep the expense in sync with amount/date/notes.
         await supabase.from('transactions')
-          .update({ date: fields.date_lent, expense: fields.amount, notes: lendNote })
+          .update({
+            date: fields.date_lent,
+            expense: fields.amount,
+            notes: lendNote,
+            account_id: fields.account_id || null,
+            original_amount: fields.amount,
+            currency: 'PHP',
+            fx_rate: 1,
+          })
           .eq('id', loan.lend_tx_id).eq('user_id', user.id)
       }
     }
@@ -300,13 +387,13 @@ export default function Loans() {
     loadLoans()
   }
 
-  const settleLoan = async (loan) => {
+  const settleLoan = async (loan, accountId = null) => {
     const ok = await confirm({
       title: 'Mark as paid?',
       message: `Mark the loan to ${loan.borrower} as settled (paid back)?${loan.deduct ? ' The amount will be added back to your money.' : ''}`,
       confirmText: 'Mark paid',
     })
-    if (!ok) return
+    if (!ok) return false
     const settledAt = todayISO()
     let repay_tx_id = null
     // If this loan was deducted, add the money back as Loan income on settle date.
@@ -320,22 +407,41 @@ export default function Loans() {
           expense: 0,
           notes: `Repaid by ${loan.borrower}`,
           user_id: user.id,
+          ...loanTxMoney(loan.amount, accountId),
         })
         .select('id')
         .single()
-      if (txErr) { await notify({ title: 'Something went wrong', message: 'Failed to record repayment: ' + txErr.message, tone: 'danger' }); return }
+      if (txErr) { await notify({ title: 'Something went wrong', message: 'Failed to record repayment: ' + txErr.message, tone: 'danger' }); return false }
       repay_tx_id = tx.id
     }
+    const patch = { is_settled: true, settled_at: settledAt, repay_tx_id }
+    if (loan.deduct) patch.repay_account_id = accountId || null
     const { error } = await supabase
       .from('loans')
-      .update({ is_settled: true, settled_at: settledAt, repay_tx_id })
+      .update(patch)
       .eq('id', loan.id).eq('user_id', user.id)
     if (error) {
       if (repay_tx_id) await supabase.from('transactions').delete().eq('id', repay_tx_id)
       await notify({ title: 'Something went wrong', message: 'Failed to settle loan: ' + error.message, tone: 'danger' })
-      return
+      return false
     }
     loadLoans()
+    return true
+  }
+
+  const askSettle = (loan) => {
+    const choices = phpWalletChoices(phpWallets, wallets, loan.account_id)
+    if (!loan.deduct || choices.length === 0) {
+      settleLoan(loan, null)
+      return
+    }
+    setSettleAccountId(defaultRepayWalletId(choices, loan))
+    setSettleLoanId(loan.id)
+  }
+
+  const confirmSettle = async (loan) => {
+    const ok = await settleLoan(loan, settleAccountId || null)
+    if (ok) setSettleLoanId(null)
   }
 
   const unsettleLoan = async (loan) => {
@@ -344,7 +450,7 @@ export default function Loans() {
       await supabase.from('transactions').delete().eq('id', loan.repay_tx_id).eq('user_id', user.id)
     }
     const { error } = await supabase.from('loans')
-      .update({ is_settled: false, settled_at: null, repay_tx_id: null })
+      .update({ is_settled: false, settled_at: null, repay_tx_id: null, repay_account_id: null })
       .eq('id', loan.id).eq('user_id', user.id)
     if (error) { await notify({ title: 'Something went wrong', message: 'Failed to un-settle loan: ' + error.message, tone: 'danger' }); return }
     loadLoans()
@@ -384,7 +490,7 @@ export default function Loans() {
           <h1 className="text-2xl font-bold tracking-tight">Loans</h1>
           <p className="text-sm text-slate-500">Track money you've lent out and get periodic reminders</p>
         </div>
-        <button onClick={() => { setShowAdd(true); setEditingId(null) }} className="btn-primary flex-shrink-0 whitespace-nowrap">
+        <button onClick={() => { setShowAdd(true); setEditingId(null); setSettleLoanId(null) }} className="btn-primary flex-shrink-0 whitespace-nowrap">
           <Plus className="w-4 h-4" /> Add loan
         </button>
       </div>
@@ -461,7 +567,13 @@ export default function Loans() {
           <h2 className="font-semibold text-sm flex items-center gap-2">
             <Plus className="w-4 h-4 text-slate-400" /> New loan
           </h2>
-          <LoanForm onSave={addLoan} onCancel={() => setShowAdd(false)} />
+          <LoanForm
+            phpWallets={phpWallets}
+            allWallets={wallets}
+            walletsReady={walletsReady}
+            onSave={addLoan}
+            onCancel={() => setShowAdd(false)}
+          />
         </div>
       )}
 
@@ -482,11 +594,15 @@ export default function Loans() {
                   <p className="text-xs font-medium text-slate-400 uppercase tracking-wide">Editing</p>
                   <LoanForm
                     initial={loan}
+                    phpWallets={phpWallets}
+                    allWallets={wallets}
+                    walletsReady={walletsReady}
                     onSave={(fields) => updateLoan(loan.id, fields, loan)}
                     onCancel={() => setEditingId(null)}
                   />
                 </>
               ) : (
+                <>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -495,6 +611,11 @@ export default function Loans() {
                       {loan.deduct && (
                         <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 text-[10px]" title="Deducted from your money">
                           From wallet
+                        </span>
+                      )}
+                      {walletName(loan.account_id) && (
+                        <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 text-[10px]">
+                          {walletName(loan.account_id)}
                         </span>
                       )}
                     </div>
@@ -507,7 +628,7 @@ export default function Loans() {
                   </div>
                   <div className="flex items-center gap-1 flex-shrink-0">
                     <button
-                      onClick={() => settleLoan(loan)}
+                      onClick={() => askSettle(loan)}
                       className="icon-btn text-slate-400 hover:text-emerald-500 hover:bg-emerald-500/10"
                       aria-label="Mark settled"
                       title="Mark as settled (paid back)"
@@ -515,7 +636,7 @@ export default function Loans() {
                       <Check className="w-3.5 h-3.5" />
                     </button>
                     <button
-                      onClick={() => { setEditingId(loan.id); setShowAdd(false) }}
+                      onClick={() => { setEditingId(loan.id); setShowAdd(false); setSettleLoanId(null) }}
                       className="icon-btn text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800"
                       aria-label="Edit"
                     >
@@ -530,6 +651,25 @@ export default function Loans() {
                     </button>
                   </div>
                 </div>
+                {settleLoanId === loan.id && (
+                  <div className="flex flex-wrap items-end gap-2 pt-1">
+                    <div className="flex-1 min-w-[12rem]">
+                      <label className="label">Repaid into</label>
+                      <select
+                        className="input"
+                        value={settleAccountId}
+                        onChange={(e) => setSettleAccountId(e.target.value)}
+                      >
+                        {phpWalletChoices(phpWallets, wallets, loan.account_id).map((w) => (
+                          <option key={w.id} value={w.id}>{w.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <button type="button" onClick={() => setSettleLoanId(null)} className="btn-ghost">Cancel</button>
+                    <button type="button" onClick={() => confirmSettle(loan)} className="btn-primary">Mark paid</button>
+                  </div>
+                )}
+                </>
               )}
             </div>
           ))}
@@ -554,6 +694,10 @@ export default function Loans() {
                     <span className="text-sm font-medium line-through text-slate-400">{loan.borrower}</span>
                     <div className="text-xs text-slate-400">
                       {formatPeso(loan.amount)}
+                      {walletName(loan.account_id) ? ` · ${walletName(loan.account_id)}` : ''}
+                      {walletName(loan.repay_account_id) && walletName(loan.repay_account_id) !== walletName(loan.account_id)
+                        ? ` → ${walletName(loan.repay_account_id)}`
+                        : ''}
                       {loan.settled_at && ` · Settled ${new Date(loan.settled_at + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`}
                     </div>
                   </div>
