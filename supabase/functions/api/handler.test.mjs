@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { handle } from './handler.ts'
 
-const tables = { api_keys: [], settings: [], transactions: [], budget: [], bills: [], loans: [] }
+const tables = { api_keys: [], settings: [], transactions: [], budget: [], bills: [], loans: [], accounts: [], transfers: [] }
 function fake() {
   return { from(t) {
     const rows = tables[t]
@@ -38,8 +38,14 @@ function fake() {
       select() { return b }, insert(p) { st.op = 'insert'; st.payload = p; return b },
       update(p) { st.op = 'update'; st.payload = p; return b }, delete() { st.op = 'delete'; return b },
       upsert(p, o) { st.op = 'upsert'; st.payload = p; st.onConflict = o.onConflict; return b },
-      eq(c, v) { st.filters.push((r) => r[c] === v); return b }, in(c, v) { st.filters.push((r) => v.includes(r[c])); return b },
-      gte(c, v) { st.filters.push((r) => r[c] >= v); return b }, lt(c, v) { st.filters.push((r) => r[c] < v); return b },
+      eq(c, v) { st.filters.push((r) => r[c] === v); return b },
+      neq(c, v) { st.filters.push((r) => r[c] !== v); return b },
+      in(c, v) { st.filters.push((r) => v.includes(r[c])); return b },
+      is(c, v) { st.filters.push((r) => r[c] === v); return b },
+      lt(c, v) { st.filters.push((r) => r[c] < v); return b },
+      lte(c, v) { st.filters.push((r) => r[c] <= v); return b },
+      gt(c, v) { st.filters.push((r) => r[c] > v); return b },
+      gte(c, v) { st.filters.push((r) => r[c] >= v); return b },
       order(c, o) { st.order = { c, asc: o?.ascending !== false }; return b }, limit(n) { st.limit = n; return b },
       maybeSingle() { st.single = 'maybe'; return b }, single() { st.single = 'one'; return b },
       then(res, rej) { return Promise.resolve(run()).then(res, rej) }
@@ -62,6 +68,11 @@ const call = async (method, path, body, key = A) => {
 
 let r = await call('POST', '/transactions', { items: [{ category: 'Food', amount: 100, date: '2026-11-01', notes: 'lunch' }, { category: 'Pets', amount: 50, date: '2026-11-02' }] })
 ok(r.s === 201, 'post tx'); const [t1, t2] = r.j.transactions
+// {items:[...]} with no currency and no account: old fields stay, PHP amount is the expense column.
+ok(Array.isArray(r.j.transactions) && t1.amount === 100 && t1.type === 'expense' && t1.category === 'Food' && t1.date === '2026-11-01' && t1.notes === 'lunch (via Bot)', 'batch old shape ' + JSON.stringify(t1))
+ok(t2.amount === 50 && t2.type === 'expense' && t2.category === 'Pets' && t2.date === '2026-11-02', 'batch old amount')
+ok(tables.transactions.find((x) => x.id === t1.id).income === 0 && tables.transactions.find((x) => x.id === t1.id).expense === 100, 'batch php columns')
+ok(tables.transactions.find((x) => x.id === t2.id).income === 0 && tables.transactions.find((x) => x.id === t2.id).expense === 50, 'batch php columns 2')
 r = await call('PATCH', '/transactions/' + t1.id, { amount: 250 })
 ok(r.s === 200 && r.j.before.amount === 100 && r.j.after.amount === 250, 'amount edit ' + JSON.stringify(r.j))
 ok(r.j.after.notes === 'lunch (via Bot) (edited via Bot)', 'tag ' + r.j.after.notes)
@@ -120,4 +131,75 @@ for (const p of ['/transactions/' + t1.id, '/bills/' + bid, '/categories/Pets', 
 ok(tables.transactions.some((x) => x.id === t1.id) && tables.bills.length === 1, 'rows survived DELETE')
 r = await call('GET', '/'); ok(r.j.endpoints.some((e) => /PATCH \/transactions/.test(e)), 'endpoints list')
 r = await call('GET', '/loans'); ok(r.s === 200, 'loans still works')
+
+// Single object, no currency and no account (no wallet named Cash): same 201 array, PHP amount.
+r = await call('POST', '/transactions', { category: 'Food', amount: 80, date: '2026-03-15', notes: 'solo' })
+ok(r.s === 201 && Array.isArray(r.j.transactions) && r.j.transactions.length === 1, 'single array ' + r.s)
+ok(r.j.transactions[0].amount === 80 && r.j.transactions[0].type === 'expense' && r.j.transactions[0].category === 'Food' && r.j.transactions[0].date === '2026-03-15' && r.j.transactions[0].notes === 'solo (via Bot)', 'single old fields ' + JSON.stringify(r.j.transactions[0]))
+let stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
+ok(stored.income === 0 && stored.expense === 80, 'single php expense')
+r = await call('POST', '/transactions', { category: 'Salary', amount: 90, date: '2026-03-18' })
+ok(r.s === 201 && r.j.transactions.length === 1 && r.j.transactions[0].amount === 90 && r.j.transactions[0].type === 'income', 'single income shape')
+stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
+ok(stored.income === 90 && stored.expense === 0, 'single php income')
+
+r = await call('GET', '/accounts')
+ok(r.s === 200 && Array.isArray(r.j.wallets) && r.j.wallets.length === 0 && r.j.totals.php_total === 0 && r.j.totals.savings_php_total === 0 && r.j.totals.is_estimate === false, 'accounts empty ' + JSON.stringify(r.j))
+r = await call('POST', '/accounts', { name: 'GCash' })
+ok(r.s === 201 && r.j.account.name === 'GCash' && r.j.account.currency === 'PHP' && r.j.account.kind === 'spending' && r.j.account.balance === 0 && r.j.account.php_estimate === 0, 'post account ' + JSON.stringify(r.j))
+r = await call('GET', '/accounts')
+ok(r.s === 200 && r.j.wallets.length === 1 && r.j.wallets[0].name === 'GCash' && r.j.totals.php_total === 0 && r.j.totals.savings_php_total === 0, 'accounts totals ' + JSON.stringify(r.j.totals))
+r = await call('POST', '/accounts', { name: 'gcash' })
+ok(r.s === 409, 'dup wallet ' + r.s + ' ' + JSON.stringify(r.j))
+ok(tables.accounts.filter((a) => String(a.name).toLowerCase() === 'gcash').length === 1, 'dup wallet not stored')
+
+r = await call('POST', '/transactions', { category: 'Food', amount: 10, currency: 'USD', date: '2026-03-16' })
+ok(r.s === 400, 'usd needs fx ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-03-16'), 'usd without fx not stored')
+
+// round2(10 * 60) = 600. Food is an expense, so that PHP figure is stored in expense and income stays 0.
+r = await call('POST', '/transactions', { category: 'Food', amount: 10, currency: 'USD', fx_rate: 60, date: '2026-03-17' })
+ok(r.s === 201 && r.j.transactions[0].amount === 600 && r.j.transactions[0].amount_php === 600 && r.j.transactions[0].original_amount === 10 && r.j.transactions[0].currency === 'USD' && r.j.transactions[0].fx_rate === 60, 'usd response ' + JSON.stringify(r.j.transactions[0]))
+stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
+ok(stored.income === 0 && stored.expense === 600 && stored.original_amount === 10 && stored.currency === 'USD' && stored.fx_rate === 60, 'usd stored ' + JSON.stringify(stored))
+
+r = await call('POST', '/accounts', { name: 'Wise', currency: 'USD', opening_date: '2026-07-01' })
+ok(r.s === 201 && r.j.account.currency === 'USD', 'wise wallet ' + JSON.stringify(r.j.account))
+const wiseId = r.j.account.id
+r = await call('POST', '/accounts', { name: 'BPI', currency: 'PHP', opening_date: '2026-07-01' })
+ok(r.s === 201 && r.j.account.currency === 'PHP', 'bpi wallet')
+const bpiId = r.j.account.id
+r = await call('POST', '/transactions', { category: 'Salary', amount: 320, currency: 'USD', fx_rate: 63.97, account: 'Wise', date: '2026-07-02' })
+ok(r.s === 201 && r.j.transactions[0].currency === 'USD' && r.j.transactions[0].original_amount === 320, 'wise income ' + JSON.stringify(r.j.transactions[0]))
+r = await call('POST', '/transfers', { from: 'Wise', to: 'BPI', from_amount: 260, to_amount: 16500, date: '2026-07-03' })
+ok(r.s === 201 && r.j.transfer.from === 'Wise' && r.j.transfer.to === 'BPI' && r.j.transfer.from_amount === 260 && r.j.transfer.to_amount === 16500, 'transfer ' + JSON.stringify(r.j.transfer))
+ok(tables.transfers.some((t) => t.from_account_id === wiseId && t.to_account_id === bpiId && t.from_amount === 260 && t.to_amount === 16500), 'transfer row')
+// gap = round2(260 * bookRate - 16500). bookRate is Wise avg_in_rate = (320 * 63.97) / 320 = 63.97, so 132.20.
+ok(r.j.gap && r.j.gap.category === 'Transaction Fee' && r.j.gap.type === 'expense' && r.j.gap.amount === 132.2, 'gap ' + JSON.stringify(r.j.gap))
+stored = r.j.gap ? tables.transactions.find((x) => x.id === r.j.gap.id) : null
+ok(stored && stored.category === 'Transaction Fee' && stored.expense === 132.2 && stored.income === 0 && stored.account_id == null, 'gap row ' + JSON.stringify(stored))
+ok(!!stored && tables.transfers.some((t) => t.fee_tx_id === stored.id), 'gap linked')
+
+// 2026-04 only: Salary 1000 PHP, Food 200 PHP (spending), Savings 100 PHP (saved), Salary 10 USD at 60 (= 600 PHP).
+// PHP totals: income 1600, expenses 300, left 1300. breakdown.left matches. by_currency sums original amounts.
+r = await call('POST', '/transactions', { category: 'Salary', amount: 1000, date: '2026-04-01' })
+ok(r.s === 201 && r.j.transactions[0].amount === 1000 && r.j.transactions[0].type === 'income', 'apr salary')
+r = await call('POST', '/transactions', { category: 'Food', amount: 200, date: '2026-04-02' })
+ok(r.s === 201 && r.j.transactions[0].amount === 200, 'apr food')
+r = await call('POST', '/transactions', { category: 'Savings', amount: 100, date: '2026-04-03' })
+ok(r.s === 201 && r.j.transactions[0].amount === 100, 'apr savings')
+r = await call('POST', '/transactions', { category: 'Salary', amount: 10, currency: 'USD', fx_rate: 60, date: '2026-04-04' })
+ok(r.s === 201 && r.j.transactions[0].amount === 600 && r.j.transactions[0].original_amount === 10 && r.j.transactions[0].currency === 'USD', 'apr usd')
+r = await call('GET', '/summary?month=2026-04')
+ok(r.s === 200 && r.j.income === 1600 && r.j.carried_over === 0 && r.j.available === 1600 && r.j.expenses === 300 && r.j.left === 1300, 'summary php ' + JSON.stringify({ income: r.j.income, expenses: r.j.expenses, left: r.j.left, available: r.j.available }))
+ok(r.j.breakdown.income === 1600 && r.j.breakdown.spending === 200 && r.j.breakdown.saved === 100 && r.j.breakdown.adjustments === 0 && r.j.breakdown.left === 1300, 'summary breakdown ' + JSON.stringify(r.j.breakdown))
+ok(r.j.by_currency.PHP.income === 1000 && r.j.by_currency.PHP.expense === 300 && r.j.by_currency.USD.income === 10 && r.j.by_currency.USD.expense === 0, 'summary by_currency ' + JSON.stringify(r.j.by_currency))
+ok(Array.isArray(r.j.wallets) && r.j.wallets.length === 3, 'summary wallets ' + (r.j.wallets && r.j.wallets.length))
+r = await call('GET', '/report?month=2026-04')
+ok(r.s === 200 && r.j.total_income === 1600 && r.j.total_expenses === 300 && r.j.left === 1300, 'report php ' + JSON.stringify({ income: r.j.total_income, expenses: r.j.total_expenses, left: r.j.left }))
+ok(r.j.breakdown.income === 1600 && r.j.breakdown.spending === 200 && r.j.breakdown.saved === 100 && r.j.breakdown.adjustments === 0 && r.j.breakdown.left === 1300, 'report breakdown ' + JSON.stringify(r.j.breakdown))
+ok(r.j.by_currency.PHP.income === 1000 && r.j.by_currency.PHP.expense === 300 && r.j.by_currency.USD.income === 10 && r.j.by_currency.USD.expense === 0 && Array.isArray(r.j.wallets), 'report by_currency')
+
+r = await call('GET', '/')
+ok(r.j.endpoints.some((e) => /GET\s+\/accounts/.test(e)) && r.j.endpoints.some((e) => /POST \/transfers/.test(e)) && r.j.endpoints.some((e) => /GET\s+\/rates/.test(e)) && r.j.endpoints.some((e) => /NOTHING CAN BE DELETED/.test(e)), 'endpoints synced')
 console.log(`pass ${pass} fail ${fail}`)
