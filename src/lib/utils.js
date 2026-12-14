@@ -14,12 +14,20 @@ export function formatPesoShort(n) {
   })
 }
 
+// Local calendar date as YYYY-MM-DD. Never toISOString(): local midnight in
+// UTC+8 is still the previous day in UTC, which shifts the date back one day.
+function localISODate(year, monthIndex, day) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${year}-${pad(monthIndex + 1)}-${pad(day)}`
+}
+
+// month is 0-based. end is the first day of the next month (December rolls to January).
 export function monthRange(year, month) {
-  const start = new Date(year, month, 1)
-  const end = new Date(year, month + 1, 1)
+  const endYear = month === 11 ? year + 1 : year
+  const endMonth = month === 11 ? 0 : month + 1
   return {
-    start: start.toISOString().slice(0, 10),
-    end: end.toISOString().slice(0, 10)
+    start: localISODate(year, month, 1),
+    end: localISODate(endYear, endMonth, 1)
   }
 }
 
@@ -39,10 +47,7 @@ export function shortMonthLabel(year, month) {
 
 export function todayISO() {
   const d = new Date()
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
+  return localISODate(d.getFullYear(), d.getMonth(), d.getDate())
 }
 
 export function classNames(...arr) {
