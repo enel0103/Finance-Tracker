@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useRef } from 'react'
-import { Wallet, Pencil, Check, X, Sparkles, RotateCcw } from 'lucide-react'
+import { Wallet, Pencil, Check, X, Sparkles, RotateCcw, Plus } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { formatPeso, monthRange } from '../lib/utils'
 import { categoryBg, isIncomeCategory } from '../lib/constants'
@@ -21,9 +21,15 @@ const SUGGESTIONS = {
   Misc:           0.05,
 }
 
+const KIND_OPTIONS = [
+  { value: 'spending', label: 'Spending' },
+  { value: 'savings', label: 'Savings' },
+  { value: 'excluded', label: 'Excluded' },
+]
+
 export default function BudgetPlan() {
   const { user } = useAuth()
-  const { allIncome, allExpense } = useCategories()
+  const { allIncome, allExpense, kindOf, setCategoryKind, addCategory } = useCategories()
   const { confirm, notify } = useConfirm()
   const now = new Date()
   const [year, setYear] = useState(now.getFullYear())
@@ -35,6 +41,11 @@ export default function BudgetPlan() {
   const [editValue, setEditValue] = useState('')
   const [saving, setSaving] = useState(false)
   const [suggesting, setSuggesting] = useState(false)
+  const [kindBusy, setKindBusy] = useState(null)
+  const [newName, setNewName] = useState('')
+  const [newKind, setNewKind] = useState('spending')
+  const [adding, setAdding] = useState(false)
+  const [addError, setAddError] = useState('')
   const inputRef = useRef(null)
 
   const load = async () => {
@@ -90,6 +101,37 @@ export default function BudgetPlan() {
   const handleKeyDown = (e, cat) => {
     if (e.key === 'Enter') saveEdit(cat)
     if (e.key === 'Escape') cancelEdit()
+  }
+
+  const handleKind = async (name, kind) => {
+    setKindBusy(name)
+    const res = await setCategoryKind(name, kind)
+    setKindBusy(null)
+    if (!res?.ok) {
+      await notify({
+        title: 'Could not save category kind',
+        message: res?.error || 'Something went wrong.',
+        tone: 'danger',
+      })
+    }
+  }
+
+  const handleAddCategory = async (e) => {
+    e.preventDefault()
+    setAddError('')
+    setAdding(true)
+    const res = await addCategory(newName, 'expense', newKind || 'spending')
+    setAdding(false)
+    if (!res.ok) {
+      setAddError(res.error || 'Could not add that category.')
+      if (res.added) {
+        setNewName('')
+        setNewKind('spending')
+      }
+      return
+    }
+    setNewName('')
+    setNewKind('spending')
   }
 
   // Apply suggested distribution based on total income budget
@@ -241,6 +283,43 @@ export default function BudgetPlan() {
             onSave={saveEdit}
             onKeyDown={handleKeyDown}
             onEditValue={setEditValue}
+            showKinds
+            kindOf={kindOf}
+            onKind={handleKind}
+            kindBusy={kindBusy}
+            footer={(
+              <form onSubmit={handleAddCategory} className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="text-xs font-medium text-slate-500">New category</div>
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_9rem_auto] gap-2">
+                  <input
+                    type="text"
+                    required
+                    maxLength={32}
+                    placeholder="New expense category"
+                    className="input"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                  />
+                  <select
+                    aria-label="Kind for new category"
+                    className="input"
+                    value={newKind}
+                    onChange={(e) => setNewKind(e.target.value)}
+                  >
+                    {KIND_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                  <button type="submit" disabled={adding} className="btn-primary">
+                    <Plus className="w-4 h-4" />
+                    {adding ? 'Adding…' : 'Add'}
+                  </button>
+                </div>
+                {addError && (
+                  <div className="text-sm text-expense bg-expense/10 px-3 py-2 rounded-lg">{addError}</div>
+                )}
+              </form>
+            )}
           />
         </>
       )}
@@ -252,13 +331,19 @@ export default function BudgetPlan() {
 }
 
 function BudgetSection({ title, rows, editingCat, editValue, saving, inputRef,
-  onEdit, onCancel, onSave, onKeyDown, onEditValue }) {
+  onEdit, onCancel, onSave, onKeyDown, onEditValue,
+  showKinds, kindOf, onKind, kindBusy, footer }) {
   return (
     <div className="card">
-      <h2 className="font-semibold mb-4 flex items-center gap-2">
+      <h2 className={`font-semibold flex items-center gap-2 ${showKinds ? 'mb-1' : 'mb-4'}`}>
         <Wallet className="w-4 h-4 text-slate-400" />
         {title}
       </h2>
+      {showKinds && (
+        <p className="text-xs text-slate-500 mb-4">
+          Savings: money parked in savings, investments or the emergency fund. Excluded: adjustments that aren't real spending.
+        </p>
+      )}
       <ul className="space-y-4">
         {rows.map((r) => {
           const isEditing = editingCat === r.cat
@@ -348,6 +433,37 @@ function BudgetSection({ title, rows, editingCat, editValue, saving, inputRef,
                 </div>
               </div>
 
+              {showKinds && (
+                <div
+                  className="flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 mb-1.5 w-full sm:w-fit"
+                  role="radiogroup"
+                  aria-label={`Kind for ${r.cat}`}
+                >
+                  {KIND_OPTIONS.map((opt) => {
+                    const current = kindOf(r.cat)
+                    const selected = KIND_OPTIONS.some((o) => o.value === current) ? current : 'spending'
+                    const on = selected === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={on}
+                        disabled={kindBusy === r.cat}
+                        onClick={() => { if (!on) onKind(r.cat, opt.value) }}
+                        className={`flex-1 sm:flex-none px-2.5 py-2 sm:py-1 rounded-md text-xs font-medium disabled:opacity-50 ${
+                          on
+                            ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
               <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                 <div className={`h-full ${barColor} transition-all`} style={{ width: `${barPct}%` }} />
               </div>
@@ -363,6 +479,7 @@ function BudgetSection({ title, rows, editingCat, editValue, saving, inputRef,
           )
         })}
       </ul>
+      {footer}
     </div>
   )
 }

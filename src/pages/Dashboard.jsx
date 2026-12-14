@@ -17,6 +17,14 @@ import ReportModal from '../components/ReportModal.jsx'
 import { supabase } from '../lib/supabase'
 import { formatPeso, monthRange, todayISO } from '../lib/utils'
 import {
+  fetchRates,
+  fetchWallets,
+  formatMoney,
+  summarize,
+  walletPhp,
+  walletTotals
+} from '../lib/ledger'
+import {
   BUFFER_CARRYOVER_CATEGORY,
   CARRYOVER_INCOME_CATEGORIES,
   categoryBg,
@@ -88,7 +96,7 @@ function computeBufferSummary(allTxs, year, month) {
 export default function Dashboard() {
   const { user } = useAuth()
   const { notify } = useConfirm()
-  const { allIncome, allExpense } = useCategories()
+  const { allIncome, allExpense, kinds } = useCategories()
   const navigate = useNavigate()
   const [showSpending, setShowSpending] = useState(false)
   const now = new Date()
@@ -106,6 +114,7 @@ export default function Dashboard() {
   const [efDeposits, setEfDeposits] = useState(0)
   const [editingEf, setEditingEf] = useState(false)
   const [efDraft, setEfDraft] = useState({ base: '', target: '' })
+  const [walletInfo, setWalletInfo] = useState({ status: 'loading', wallets: [], rates: {} })
 
   const loadTxs = async () => {
     setLoading(true)
@@ -162,6 +171,21 @@ export default function Dashboard() {
     loadSettings()
   }, [])
 
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const ws = await fetchWallets(user.id)
+        let rates = {}
+        try { rates = await fetchRates(user.id) } catch { rates = {} }
+        if (!cancelled) setWalletInfo({ status: 'ready', wallets: ws || [], rates: rates || {} })
+      } catch {
+        if (!cancelled) setWalletInfo({ status: 'hidden', wallets: [], rates: {} })
+      }
+    })()
+    return () => { cancelled = true }
+  }, [user.id])
+
   const totals = useMemo(() => {
     let income = 0
     let expense = 0
@@ -199,6 +223,13 @@ export default function Dashboard() {
     () => computeBufferSummary(allTxs, year, month),
     [allTxs, year, month]
   )
+
+  // Kind split for this month. left stays total income − total expense (same as totals.net).
+  const monthSummary = useMemo(() => summarize(txs, kinds), [txs, kinds])
+
+  const savingsWallets = walletInfo.status === 'ready'
+    ? walletInfo.wallets.filter((w) => w.kind === 'savings')
+    : []
 
   useEffect(() => {
     const amount = Math.max(0, bufferSummary.availableFromPast)
@@ -344,6 +375,13 @@ export default function Dashboard() {
           accent="text-expense bg-expense/10"
           actionLabel="See breakdown"
           onClick={() => setShowSpending(true)}
+          lines={[
+            { label: 'Spending', value: monthSummary.spending },
+            { label: 'Saved', value: monthSummary.saved },
+            ...(monthSummary.adjustments !== 0
+              ? [{ label: 'Adjustments', value: monthSummary.adjustments }]
+              : []),
+          ]}
         />
         <SummaryCard
           label="Buffer"
@@ -364,6 +402,27 @@ export default function Dashboard() {
           allIncome={allIncome}
           allExpense={allExpense}
           onClose={() => setShowSpending(false)}
+        />
+      )}
+
+      <MonthBreakdown summary={monthSummary} />
+
+      {walletInfo.status === 'ready' && walletInfo.wallets.length === 0 && (
+        <div>
+          <button
+            type="button"
+            onClick={() => navigate('/wallets')}
+            className="text-sm font-medium text-emerald-600 dark:text-emerald-400"
+          >
+            Set up wallets
+          </button>
+        </div>
+      )}
+      {walletInfo.status === 'ready' && walletInfo.wallets.length > 0 && (
+        <WalletsCard
+          wallets={walletInfo.wallets}
+          rates={walletInfo.rates}
+          onOpen={() => navigate('/wallets')}
         />
       )}
 
@@ -435,7 +494,8 @@ export default function Dashboard() {
         <CategoryList title="Expenses by Category" rows={expenseRows} loading={loading} type="expense" />
       </div>
 
-      {/* Emergency Fund */}
+      {/* Emergency Fund stays as it is. Savings wallets sit beside it when there are any. */}
+      <div className={savingsWallets.length > 0 ? 'grid grid-cols-1 lg:grid-cols-2 gap-4 items-start' : undefined}>
       <div className="card">
         <div className="flex items-start justify-between mb-4">
           <div className="flex items-center gap-3">
@@ -524,11 +584,15 @@ export default function Dashboard() {
           </span>
         </div>
       </div>
+      {savingsWallets.length > 0 && (
+        <SavingsCard wallets={walletInfo.wallets} rates={walletInfo.rates} />
+      )}
+      </div>
     </div>
   )
 }
 
-function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick, actionLabel }) {
+function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick, actionLabel, lines }) {
   // Cards with an onClick render as a real button so they work with keyboard
   // and screen readers, and get a hover state + "action ›" hint.
   const Tag = onClick ? 'button' : 'div'
@@ -554,6 +618,18 @@ function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick,
       <div className={`${formatPeso(value).length > 11 ? 'text-lg' : 'text-xl'} sm:text-2xl font-bold tabular-nums ${value < 0 ? 'text-expense' : ''}`}>
         {formatPeso(value)}
       </div>
+      {lines?.length > 0 && (
+        <ul className="mt-2 space-y-0.5">
+          {lines.map((line) => (
+            <li key={line.label} className="flex items-baseline justify-between gap-2 text-[11px] text-slate-500 min-w-0">
+              <span className="truncate">{line.label}</span>
+              <span className={`shrink-0 tabular-nums font-medium ${line.value < 0 ? 'text-expense' : 'text-slate-700 dark:text-slate-200'}`}>
+                {formatPeso(line.value)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
       {onClick && actionLabel && (
         <div className="mt-2 flex items-center gap-0.5 text-xs font-medium text-slate-400 group-hover:text-emerald-500 transition-colors">
           {actionLabel}
@@ -571,6 +647,126 @@ function BufferStat({ label, value, strong }) {
       <div className={`${strong ? 'text-xl' : 'text-base'} font-bold ${value < 0 ? 'text-expense' : 'text-emerald-500'}`}>
         {formatPeso(value)}
       </div>
+    </div>
+  )
+}
+
+function MonthBreakdown({ summary }) {
+  const rows = [
+    { label: 'Income', value: summary.income },
+    { label: 'Spending', value: summary.spending },
+    { label: 'Saved', value: summary.saved, hint: 'savings, investments, emergency fund' },
+  ]
+  if (summary.adjustments !== 0) rows.push({ label: 'Adjustments', value: summary.adjustments })
+  rows.push({ label: 'Left', value: summary.left, strong: true })
+
+  return (
+    <div className="card !p-4">
+      <h2 className="text-sm font-semibold mb-3">This month</h2>
+      <ul className="space-y-2">
+        {rows.map((r) => (
+          <li key={r.label} className="flex items-baseline justify-between gap-3">
+            <span className="min-w-0">
+              <span className={`text-sm ${r.strong ? 'font-semibold' : 'text-slate-600 dark:text-slate-300'}`}>{r.label}</span>
+              {r.hint && <span className="block text-[11px] text-slate-400">{r.hint}</span>}
+            </span>
+            <span className={`tabular-nums ${r.strong ? 'text-base font-bold' : 'text-sm font-medium'} ${r.value < 0 ? 'text-expense' : ''}`}>
+              {formatPeso(r.value)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+function WalletsCard({ wallets, rates, onOpen }) {
+  const totals = walletTotals(wallets, rates)
+  const approx = totals.estimate || totals.missingRate
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="card w-full text-left group cursor-pointer transition hover:border-emerald-500/40 hover:shadow-md active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+    >
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-3">
+          <div className="p-2 rounded-lg bg-slate-500/10 text-slate-500">
+            <Wallet className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="font-semibold">Wallets</h2>
+            <p className="text-xs text-slate-500">Balances by wallet</p>
+          </div>
+        </div>
+        <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-500" />
+      </div>
+      <ul className="space-y-2">
+        {wallets.map((w) => {
+          const priced = walletPhp(w, rates)
+          const foreign = w.currency && w.currency !== 'PHP'
+          return (
+            <li key={w.id} className="flex items-baseline justify-between gap-3 text-sm min-w-0">
+              <span className="truncate">{w.name}</span>
+              <span className="shrink-0 text-right tabular-nums">
+                <span className="font-semibold">{formatMoney(w.balance, w.currency || 'PHP')}</span>
+                {foreign && priced.php != null && (
+                  <span className="block text-xs text-slate-500">≈ {formatMoney(priced.php)}</span>
+                )}
+                {foreign && priced.php == null && (
+                  <span className="block text-xs text-slate-400">no rate yet</span>
+                )}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+      <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 flex items-baseline justify-between gap-3">
+        <span className="text-sm text-slate-500">Total</span>
+        <span className="font-bold tabular-nums">
+          {approx ? '≈ ' : ''}{formatMoney(totals.total)}
+        </span>
+      </div>
+    </button>
+  )
+}
+
+function SavingsCard({ wallets, rates }) {
+  const savingsWallets = wallets.filter((w) => w.kind === 'savings')
+  const savingsTotal = walletTotals(wallets, rates).savings
+  const savingsMeta = walletTotals(savingsWallets, rates)
+  const approx = savingsMeta.estimate || savingsMeta.missingRate
+  return (
+    <div className="card">
+      <div className="flex items-center gap-3 mb-4">
+        <div className="p-2 rounded-lg bg-savings/10 text-savings">
+          <PiggyBank className="w-5 h-5" />
+        </div>
+        <div>
+          <h2 className="font-semibold">Savings</h2>
+          <p className="text-xs text-slate-500">Savings wallets, in pesos</p>
+        </div>
+      </div>
+      <div className="text-2xl font-bold text-savings tabular-nums mb-3">
+        {approx ? '≈ ' : ''}{formatMoney(savingsTotal)}
+      </div>
+      <ul className="space-y-2">
+        {savingsWallets.map((w) => {
+          const priced = walletPhp(w, rates)
+          const foreign = w.currency && w.currency !== 'PHP'
+          return (
+            <li key={w.id} className="flex items-baseline justify-between gap-3 text-sm min-w-0">
+              <span className="truncate">{w.name}</span>
+              <span className="shrink-0 text-right tabular-nums text-slate-600 dark:text-slate-300">
+                <span className="font-medium">{formatMoney(w.balance, w.currency || 'PHP')}</span>
+                {foreign && priced.php != null && (
+                  <span className="block text-xs text-slate-500">≈ {formatMoney(priced.php)}</span>
+                )}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
     </div>
   )
 }
