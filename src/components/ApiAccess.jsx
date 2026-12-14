@@ -28,25 +28,29 @@ function setupMessage(key) {
     `Base URL: ${API_URL}`,
     `API key: ${key}`,
     'Send the key on every request as the header:  Authorization: Bearer <API key>',
-    'Requests and responses are JSON. Amounts are in Philippine pesos.',
+    'Requests and responses are JSON. Amounts are in the entry currency; PHP is the default, and a foreign amount needs fx_rate.',
     '',
     `Start with GET ${API_URL} to get the full list of endpoints. The main ones:`,
-    '- GET /categories — my income and expense categories',
-    '- POST /transactions {category, amount, date?, notes?} or {items:[...]} — add entries (date defaults to today, YYYY-MM-DD)',
-    '- GET /summary?month=YYYY-MM — income, available, expenses and what is left',
-    '- GET /report?month=YYYY-MM — spending per category with each entry',
-    '- GET /transactions?month=YYYY-MM — list entries',
+    '- GET /categories — my income and expense categories, each with a kind (income categories are "income"; expense kinds are spending, savings or excluded)',
+    '- POST /categories {name, type, kind?} — add a category (type: income or expense; kind is expense only)',
+    '- PATCH /categories/<name> {name?, kind?} — rename a custom category (its transactions and budget follow; built-in names cannot change) or set kind on any expense category, including built-ins',
+    '- POST /transactions {category, amount, date?, notes?, account?, currency?, fx_rate?} or {items:[...]} — add entries. amount is in that currency. date defaults to today (YYYY-MM-DD). account is a wallet name or id; omit it to use my active Cash wallet if I have one. currency defaults to the wallet currency (PHP if there is no wallet) and must match it. Non-PHP requires fx_rate (PHP per 1 unit). Never guess a rate.',
+    '- PATCH /transactions/<id> {amount?, category?, date?, notes?, account?, fx_rate?} — fix an entry; amount is the original amount. Returns {before, after} so a change can be undone by sending the old values back',
+    '- GET /summary?month=YYYY-MM — income, available, expenses, what is left, plus breakdown (income, spending, saved, adjustments, left), wallets and by_currency',
+    '- GET /report?month=YYYY-MM — spending per category with each entry, plus breakdown, wallets and by_currency',
+    '- GET /transactions?month=YYYY-MM — list entries (each has account, currency, original_amount, fx_rate, amount_php)',
     '- GET /budget and PUT /budget {category, amount} — read and change my budget',
-    '- POST /categories {name, type} — add a category (type: income or expense)',
-    '- GET /loans — money I lent out; POST /loans {borrower, amount, date_lent?, notes?, remind_every_days?} — add one',
-    '- PATCH /loans/<id> {is_settled: true} — mark a loan paid back ({is_settled: false} undoes it); can also change borrower, amount, date_lent, notes, remind_every_days',
-    '- PATCH /transactions/<id> {amount?, category?, date?, notes?} — fix an entry; returns {before, after} so a change can be undone by sending the old values back',
-    '- PATCH /categories/<name> {name} — rename a custom category (its transactions and budget follow; built-in ones cannot be renamed)',
+    '- GET /accounts — my wallets, balances and a PHP estimate. POST /accounts {name, currency?, kind?, opening_balance?, opening_date?, opening_rate?} creates one. PATCH /accounts/<id> edits it; is_active: false deactivates it. Currency cannot change after the wallet has entries or transfers',
+    '- POST /accounts/<id>/reconcile {actual, fx_rate?, date?} — set what is really in a wallet. fx_rate is required when the wallet is not PHP',
+    '- GET /transfers?month=YYYY-MM and POST /transfers {from, to, from_amount, to_amount?, rate?, fee?, date?, notes?} — move money between wallets. Same currency: to_amount defaults to from_amount minus fee. A conversion can record a Transaction Fee or FX gain. PATCH /transfers/<id> changes one and returns {before, after}',
+    '- GET /rates and PUT /rates/<currency> {rate} — latest PHP-per-unit rates',
+    '- GET /loans — money I lent out; POST /loans {borrower, amount, date_lent?, notes?, remind_every_days?, account?, repay_account?} — add one. account and repay_account must be PHP wallets',
+    '- PATCH /loans/<id> {is_settled: true} — mark a loan paid back ({is_settled: false} undoes it); can also change borrower, amount, date_lent, notes, remind_every_days, account, repay_account',
     '- GET /bills — recurring bills; POST /bills {name, due_day, amount?, remind_days_before?, notes?}; PATCH /bills/<id> {name?, due_day?, amount?, remind_days_before?, notes?, is_active?}',
-    '- GET /history',
+    '- GET /history — each month includes a breakdown',
     '',
     'NOTHING can be deleted through this API. There is no DELETE endpoint. To undo a wrong entry, tell me and I will remove it in the app, or PATCH it back using the "before" values.',
-    'Rules: only use categories from GET /categories (add a new one first if I ask).',
+    'Rules: only use categories from GET /categories (add a new one first if I ask). Do not invent an fx_rate.',
     'Money I lend goes in POST /loans, not as a Loan expense: the loan records that expense itself.',
     'Before saving, repeat the entries back to me and wait for my OK.',
     'Keep this key secret and never show it in a reply.'
@@ -135,9 +139,10 @@ export default function ApiAccess() {
         </h2>
         <p className="text-xs text-slate-500 mt-1">
           Let a bot or another app read and add to your data. A key gives full read access to your
-          finances, so only give it to tools you trust. It can add and edit entries, rename custom
-          categories, change budgets, add and edit bills, and add, edit or mark loans paid, but it
-          cannot delete anything.
+          finances, so only give it to tools you trust. It can add and edit entries (with wallet,
+          currency and rate), wallets, transfers, reconciliations, rates and category kinds, rename
+          custom categories, change budgets, add and edit bills, and add, edit or mark loans paid,
+          but it cannot delete anything.
         </p>
       </div>
 
