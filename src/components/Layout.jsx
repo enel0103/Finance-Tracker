@@ -6,12 +6,17 @@ const NAV = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/transactions', label: 'Transactions', icon: Receipt },
   { to: '/budget', label: 'Budget', icon: Wallet },
+  { to: '/wallets', label: 'Wallets', icon: Wallet },
   { to: '/bills', label: 'Bills', icon: Bell },
   { to: '/loans', label: 'Loans', icon: HandCoins },
   { to: '/history', label: 'History', icon: History }
 ]
 
-const BOTTOM_NAV = NAV.slice(0, 5)
+// The bottom bar stays five tabs wide. Wallets and History are in the sidebar
+// and in the phone header, same place History already lived.
+const BOTTOM_PATHS = new Set(['/', '/transactions', '/budget', '/bills', '/loans'])
+const BOTTOM_NAV = NAV.filter((item) => BOTTOM_PATHS.has(item.to))
+const HEADER_NAV = NAV.filter((item) => !BOTTOM_PATHS.has(item.to))
 
 const headerIconTone = (isActive) =>
   isActive
@@ -109,17 +114,20 @@ export default function Layout() {
               <div className="text-[10px] text-slate-500">Finance Tracker</div>
             </div>
           </div>
-          <div className="flex items-center gap-1">
-            <span className="text-xs text-slate-500 mr-1">{title}</span>
-            {/* History doesn't fit in the 5-tab bottom nav, so phones reach it from here.
+          <div className="flex items-center gap-1 min-w-0">
+            <span className="text-xs text-slate-500 mr-1 truncate">{title}</span>
+            {/* Wallets and History don't fit in the 5-tab bottom nav, so phones reach them from here.
                 Sign out moved to the Settings page, away from these small icons. */}
-            <NavLink
-              to="/history"
-              className={({ isActive }) => `icon-btn ${headerIconTone(isActive)}`}
-              aria-label="Monthly history"
-            >
-              <History className="w-5 h-5" />
-            </NavLink>
+            {HEADER_NAV.map(({ to, label, icon: Icon }) => (
+              <NavLink
+                key={to}
+                to={to}
+                className={({ isActive }) => `icon-btn ${headerIconTone(isActive)}`}
+                aria-label={to === '/history' ? 'Monthly history' : label}
+              >
+                <Icon className="w-5 h-5" />
+              </NavLink>
+            ))}
             <NavLink
               to="/settings"
               className={({ isActive }) => `icon-btn ${headerIconTone(isActive)}`}
@@ -135,7 +143,7 @@ export default function Layout() {
         </div>
       </main>
 
-      {/* Bottom nav (mobile) — shows first 5 nav items */}
+      {/* Bottom nav (mobile) — five tabs. Wallets and History stay in the header. */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-20 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-[env(safe-area-inset-bottom)]">
         <div className="grid grid-cols-5">
           {BOTTOM_NAV.map(({ to, label, icon: Icon }) => (

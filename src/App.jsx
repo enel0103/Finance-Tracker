@@ -9,6 +9,7 @@ import Login from './pages/Login.jsx'
 import Settings from './pages/Settings.jsx'
 import Bills from './pages/Bills.jsx'
 import Loans from './pages/Loans.jsx'
+import Wallets from './pages/Wallets.jsx'
 import { ensureSeed } from './lib/seed.js'
 import { useAuth } from './contexts/AuthContext.jsx'
 import { CategoriesProvider } from './contexts/CategoriesContext.jsx'
@@ -54,6 +55,7 @@ export default function App() {
           <Route path="/history" element={<MonthlyHistory />} />
           <Route path="/bills" element={<Bills />} />
           <Route path="/loans" element={<Loans />} />
+          <Route path="/wallets" element={<Wallets />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
