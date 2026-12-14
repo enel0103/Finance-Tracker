@@ -100,7 +100,7 @@ Notes:
 - The same loan (borrower, amount, date) sent twice within a minute is
   refused with `409`.
 - `account` on a transaction is a wallet name (any case) or id. Leave it out
-  and the entry goes to the active wallet named Cash, if you have one. Leave
+  and the entry goes to the active wallet named Maya, else Cash, else none. Leave
   currency out and it uses the wallet's currency, or PHP when there is no
   wallet. A currency that does not match the wallet is `400`.
 - `amount` is what moved in that currency (`original_amount`). `income` and

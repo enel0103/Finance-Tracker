@@ -44,7 +44,7 @@ const ENDPOINTS = [
   'GET  /categories                      -> income and expense category names, plus kinds (income categories are "income")',
   'POST /categories   {name, type, kind?} -> add a category; type is "income" or "expense". kind (expense only) is "spending", "savings" or "excluded"',
   'GET  /transactions ?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD, optional &category= &limit=',
-  'POST /transactions {category, amount, date?, notes?, account?, currency?, fx_rate?}  or  {items: [ ...same fields ]} (max 50). amount is in the entry currency. account is a wallet name or id (omitted: active wallet named Cash, else none). currency defaults to the wallet currency, or PHP if there is no wallet, and must match the wallet. Non-PHP requires fx_rate (PHP per 1 unit); the API never guesses a rate.',
+  'POST /transactions {category, amount, date?, notes?, account?, currency?, fx_rate?}  or  {items: [ ...same fields ]} (max 50). amount is in the entry currency. account is a wallet name or id (omitted: active wallet named Maya, else Cash, else none). currency defaults to the wallet currency, or PHP if there is no wallet, and must match the wallet. Non-PHP requires fx_rate (PHP per 1 unit); the API never guesses a rate.',
   'PATCH /transactions/<id>  {amount?, category?, date?, notes?, account?, fx_rate?} -> {before, after}; amount is the original amount in the entry currency; only the fields you send change',
   'GET  /summary      ?month=YYYY-MM     -> income, carried over, available, expenses, left, per category, plus breakdown, wallets and by_currency',
   'GET  /report       ?month=YYYY-MM     -> every category with its individual entries, plus breakdown, wallets and by_currency',
@@ -633,7 +633,10 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
   const items = itemsOf(body)
   const cats = await loadCategories(db, userId)
   const accounts = await loadUserAccounts(db, userId)
-  const cash = accounts.find((a) => a.is_active && String(a.name).toLowerCase() === 'cash') || null
+  // Case-insensitive. Active Maya wins, then active Cash, then no wallet (legacy).
+  const defaultWallet = accounts.find((a) => a.is_active && String(a.name).toLowerCase() === 'maya')
+    || accounts.find((a) => a.is_active && String(a.name).toLowerCase() === 'cash')
+    || null
   const today = todayISO()
   // Validate everything first so a bad item never leaves a half-saved batch.
   const rows = items.map((item, i) => {
@@ -643,9 +646,9 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
       const amount = parseAmount(item.amount)
       const date = item.date ?? today
       if (!isValidDate(date)) throw new ApiError(400, `date must look like YYYY-MM-DD, got "${item.date}"`)
-      // Blank account uses the active wallet named Cash when the user has one, else no wallet (legacy).
+      // Blank account uses the active wallet named Maya, else Cash, else no wallet (legacy).
       const wallet = item.account == null || item.account === ''
-        ? cash
+        ? defaultWallet
         : requireActiveWallet(accounts, item.account)
       let currency: string
       if (item.currency != null && item.currency !== '') {

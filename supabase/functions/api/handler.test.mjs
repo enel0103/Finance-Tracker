@@ -202,4 +202,23 @@ ok(r.j.by_currency.PHP.income === 1000 && r.j.by_currency.PHP.expense === 300 &&
 
 r = await call('GET', '/')
 ok(r.j.endpoints.some((e) => /GET\s+\/accounts/.test(e)) && r.j.endpoints.some((e) => /POST \/transfers/.test(e)) && r.j.endpoints.some((e) => /GET\s+\/rates/.test(e)) && r.j.endpoints.some((e) => /NOTHING CAN BE DELETED/.test(e)), 'endpoints synced')
+
+// Default wallet when account is omitted: active Maya, else active Cash, else none.
+// Created after the wallet-count checks above (GCash, Wise, BPI).
+r = await call('POST', '/accounts', { name: 'Maya', currency: 'PHP' })
+ok(r.s === 201 && r.j.account.name === 'Maya' && r.j.account.currency === 'PHP' && r.j.account.is_active === true, 'maya wallet ' + JSON.stringify(r.j.account))
+const mayaId = r.j.account.id
+r = await call('POST', '/accounts', { name: 'Cash', currency: 'PHP' })
+ok(r.s === 201 && r.j.account.name === 'Cash' && r.j.account.currency === 'PHP' && r.j.account.is_active === true, 'cash wallet ' + JSON.stringify(r.j.account))
+const cashId = r.j.account.id
+r = await call('POST', '/transactions', { category: 'Food', amount: 15, date: '2026-08-01' })
+ok(r.s === 201 && r.j.transactions.length === 1 && r.j.transactions[0].account === 'Maya', 'default maya response ' + JSON.stringify(r.j.transactions && r.j.transactions[0]))
+stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
+ok(stored && stored.account_id === mayaId, 'default maya account_id ' + JSON.stringify(stored && stored.account_id))
+r = await call('PATCH', '/accounts/' + mayaId, { is_active: false })
+ok(r.s === 200 && r.j.after.is_active === false, 'deactivate maya ' + JSON.stringify(r.j.after && { is_active: r.j.after.is_active }))
+r = await call('POST', '/transactions', { category: 'Food', amount: 16, date: '2026-08-02' })
+ok(r.s === 201 && r.j.transactions.length === 1 && r.j.transactions[0].account === 'Cash', 'default cash response ' + JSON.stringify(r.j.transactions && r.j.transactions[0]))
+stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
+ok(stored && stored.account_id === cashId, 'default cash account_id ' + JSON.stringify(stored && stored.account_id))
 console.log(`pass ${pass} fail ${fail}`)
