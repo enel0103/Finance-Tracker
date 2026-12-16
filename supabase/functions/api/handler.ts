@@ -44,8 +44,8 @@ const ENDPOINTS = [
   'GET  /categories                      -> income and expense category names, plus kinds (income categories are "income")',
   'POST /categories   {name, type, kind?} -> add a category; type is "income" or "expense". kind (expense only) is "spending", "savings" or "excluded"',
   'GET  /transactions ?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD, optional &category= &limit=',
-  'POST /transactions {category, amount, date?, notes?, account?, currency?, fx_rate?}  or  {items: [ ...same fields ]} (max 50). amount is in the entry currency. account is a wallet name or id (omitted: active wallet named Maya, else Cash, else none). currency defaults to the wallet currency, or PHP if there is no wallet, and must match the wallet. Non-PHP requires fx_rate (PHP per 1 unit); the API never guesses a rate.',
-  'PATCH /transactions/<id>  {amount?, category?, date?, notes?, account?, fx_rate?} -> {before, after}; amount is the original amount in the entry currency; only the fields you send change',
+  'POST /transactions {category, amount, date?, notes?, account?, from_account?, currency?, fx_rate?}  or  {items: [ ...same fields ]} (max 50). amount is in the entry currency. account is a wallet name or id (omitted: active wallet named Maya, else Cash, else none). Money moved from your own wallet (e.g. buffer top-up from MariBank): send `from_account` with the wallet it came from (name or id; `from_account_id` is the same). Income only; the source must be an active wallet of yours, in the same currency as the destination, and not the destination itself. currency defaults to the wallet currency, or PHP if there is no wallet, and must match the wallet. Non-PHP requires fx_rate (PHP per 1 unit); the API never guesses a rate.',
+  'PATCH /transactions/<id>  {amount?, category?, date?, notes?, account?, from_account?, fx_rate?} -> {before, after}; amount is the original amount in the entry currency; only the fields you send change. from_account or from_account_id null clears the source; switching the entry to an expense clears it.',
   'GET  /summary      ?month=YYYY-MM     -> income, carried over, available, expenses, left, per category, plus breakdown, wallets and by_currency',
   'GET  /report       ?month=YYYY-MM     -> every category with its individual entries, plus breakdown, wallets and by_currency',
   'GET  /history                         -> totals for every month on record, each with a breakdown',
@@ -365,6 +365,69 @@ function requirePhpWallet(accounts: any[], ref: unknown) {
   return w
 }
 
+function blankWalletRef(v: unknown) {
+  return v == null || v === ''
+}
+
+// omit: field not sent (PATCH keeps the stored source). clear: null or ''.
+// set: from_account and/or from_account_id, each a name or id, like `account`.
+function sourceFieldState(body: any): 'omit' | 'clear' | 'set' {
+  const hasId = body.from_account_id !== undefined
+  const hasName = body.from_account !== undefined
+  if (!hasId && !hasName) return 'omit'
+  const idBlank = !hasId || blankWalletRef(body.from_account_id)
+  const nameBlank = !hasName || blankWalletRef(body.from_account)
+  return idBlank && nameBlank ? 'clear' : 'set'
+}
+
+function resolveSourceWallet(accounts: any[], body: any) {
+  const idBlank = body.from_account_id === undefined || blankWalletRef(body.from_account_id)
+  const nameBlank = body.from_account === undefined || blankWalletRef(body.from_account)
+  let wallet: any = null
+  if (!idBlank) wallet = requireActiveWallet(accounts, body.from_account_id)
+  if (!nameBlank) {
+    const byName = requireActiveWallet(accounts, body.from_account)
+    if (wallet && wallet.id !== byName.id) {
+      throw new ApiError(400, 'from_account and from_account_id must refer to the same wallet.')
+    }
+    wallet = byName
+  }
+  return wallet
+}
+
+function assertSourceMatchesDest(source: any, dest: any | null) {
+  if (!dest) throw new ApiError(400, 'A destination wallet is required when a source wallet is set.')
+  if (source.currency !== dest.currency) {
+    throw new ApiError(400, `Source wallet "${source.name}" (${source.currency}) must use the same currency as destination "${dest.name}" (${dest.currency}).`)
+  }
+  if (source.id === dest.id) {
+    throw new ApiError(400, `Source wallet "${source.name}" cannot be the same as the destination wallet.`)
+  }
+}
+
+// Source wallet for an income row (money moved out of one of your own wallets).
+// previousId is kept when the payload omits the field. An expense always clears it.
+function nextFromAccountId(accounts: any[], body: any, destId: string | null, isIncome: boolean, previousId: string | null): string | null {
+  const state = sourceFieldState(body)
+  if (!isIncome) {
+    if (state === 'set') throw new ApiError(400, 'A source wallet is only allowed on income.')
+    return null
+  }
+  if (state === 'clear') return null
+  const dest = destId ? accounts.find((a) => a.id === destId) || null : null
+  if (state === 'set') {
+    const source = resolveSourceWallet(accounts, body)
+    assertSourceMatchesDest(source, dest)
+    return source.id
+  }
+  if (body.account !== undefined && previousId) {
+    const source = accounts.find((a) => a.id === previousId) || null
+    if (source) assertSourceMatchesDest(source, dest)
+    else if (!dest) throw new ApiError(400, 'A destination wallet is required when a source wallet is set.')
+  }
+  return previousId
+}
+
 // Balance and avg_in_rate from plain tables (do not query account_balances).
 // Only rows dated on or after opening_date count. avg_in_rate is null when the denominator is 0.
 function walletFigures(account: any, txs: any[], transfers: any[]) {
@@ -372,11 +435,16 @@ function walletFigures(account: any, txs: any[], transfers: any[]) {
   const opening = Number(account.opening_balance) || 0
   let balance = opening
   for (const t of txs) {
-    if (t.account_id !== account.id || dayOf(t.date) < start) continue
+    if (dayOf(t.date) < start) continue
     const orig = Number(t.original_amount)
     if (!Number.isFinite(orig)) continue
-    if ((Number(t.income) || 0) > 0) balance += orig
-    else balance -= orig
+    const income = (Number(t.income) || 0) > 0
+    if (t.account_id === account.id) {
+      if (income) balance += orig
+      else balance -= orig
+    }
+    // Income funded from this wallet (the account_balances view does the same).
+    if (income && t.from_account_id === account.id) balance -= orig
   }
   for (const f of transfers) {
     if (dayOf(f.date) < start) continue
@@ -512,6 +580,8 @@ const publicTx = (t: any, names: Record<string, string> = {}) => {
     amount: php,
     notes: t.notes || null,
     account: t.account_id ? (names[t.account_id] ?? null) : null,
+    from_account_id: t.from_account_id ?? null,
+    from_account: t.from_account_id ? (names[t.from_account_id] ?? null) : null,
     currency,
     original_amount: originalOf(t),
     fx_rate: t.fx_rate == null || t.fx_rate === '' ? 1 : Number(t.fx_rate),
@@ -671,6 +741,7 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
         notes: notes ? `${notes} ${tag}` : tag,
         user_id: userId,
         account_id: wallet ? wallet.id : null,
+        from_account_id: nextFromAccountId(accounts, item, wallet ? wallet.id : null, cat.isIncome, null),
         currency,
         original_amount: amount,
         fx_rate: fx
@@ -688,12 +759,13 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
   return { saved: saved.length, transactions: saved.map((t) => publicTx(t, names)) }
 }
 
-const TX_EDIT_FIELDS = ['amount', 'category', 'date', 'notes', 'account', 'fx_rate']
+const TX_EDIT_FIELDS = ['amount', 'category', 'date', 'notes', 'account', 'from_account', 'from_account_id', 'fx_rate']
 const EDITED_TAG_RE = /\s*\(edited via [^)]*\)\s*$/
 
 // Edit one transaction, as the Transactions page's edit form does (date,
 // category, amount, notes). Only the fields sent change. Switching to a
 // category of the other kind moves the amount between income and expense.
+// A source wallet is income-only; becoming an expense clears it. null clears it too.
 // Rows tied to loans or carryovers are left to their own screens.
 async function patchTransaction(db: any, userId: string, keyName: string, id: string, body: any) {
   const unknown = Object.keys(body).filter((k) => !TX_EDIT_FIELDS.includes(k))
@@ -729,6 +801,7 @@ async function patchTransaction(db: any, userId: string, keyName: string, id: st
       currency = w.currency
     }
   }
+  const fromAccountId = nextFromAccountId(accounts, body, accountId, isIncome, before.from_account_id ?? null)
   const sameCurrency = (before.currency || 'PHP') === currency
   let fx: number
   if (currency === 'PHP') {
@@ -757,6 +830,7 @@ async function patchTransaction(db: any, userId: string, keyName: string, id: st
     expense: isIncome ? 0 : php,
     notes: text ? `${text} ${tag}` : tag,
     account_id: accountId,
+    from_account_id: fromAccountId,
     currency,
     original_amount: original,
     fx_rate: fx
@@ -1517,9 +1591,10 @@ function splitTransfer(view: any) {
 
 async function walletHasActivity(db: any, userId: string, id: string) {
   const txs = unwrap(await db.from('transactions').select('id').eq('user_id', userId).eq('account_id', id)) as any[]
+  const funded = unwrap(await db.from('transactions').select('id').eq('user_id', userId).eq('from_account_id', id)) as any[]
   const outF = unwrap(await db.from('transfers').select('id').eq('user_id', userId).eq('from_account_id', id)) as any[]
   const inn = unwrap(await db.from('transfers').select('id').eq('user_id', userId).eq('to_account_id', id)) as any[]
-  return (txs?.length || 0) + (outF?.length || 0) + (inn?.length || 0) > 0
+  return (txs?.length || 0) + (funded?.length || 0) + (outF?.length || 0) + (inn?.length || 0) > 0
 }
 
 async function getAccounts(db: any, userId: string, q: URLSearchParams) {

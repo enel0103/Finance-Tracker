@@ -45,7 +45,7 @@ curl -H "Authorization: Bearer <your key>" https://<project-ref>.supabase.co/fun
 | GET | `/categories` | Income and expense category names, plus `kinds`. Income categories are `"income"` |
 | POST | `/categories` | Add a category: `{name, type, kind?}`. `type` is `income` or `expense`. `kind` is expense only: `spending`, `savings` or `excluded` |
 | GET | `/transactions` | `?month=YYYY-MM` or `?from=&to=`; optional `&category=` `&limit=` |
-| POST | `/transactions` | `{category, amount, date?, notes?, account?, currency?, fx_rate?}` or `{items: [...]}` (max 50). `amount` is in the entry's currency |
+| POST | `/transactions` | `{category, amount, date?, notes?, account?, from_account?, currency?, fx_rate?}` or `{items: [...]}` (max 50). `amount` is in the entry's currency. `from_account` is an optional source wallet on income |
 | GET | `/summary` | `?month=YYYY-MM`: the existing totals, plus `breakdown`, `wallets` and `by_currency` |
 | GET | `/report` | `?month=YYYY-MM`: every category with its entries, plus `breakdown`, `wallets` and `by_currency` |
 | GET | `/history` | Totals for every month on record, each with a `breakdown` |
@@ -55,7 +55,7 @@ curl -H "Authorization: Bearer <your key>" https://<project-ref>.supabase.co/fun
 | GET | `/loans` | Money lent out and whether it is settled |
 | POST | `/loans` | `{borrower, amount, date_lent?, notes?, remind_every_days?, deduct?, link_transaction_id?, account?, repay_account?}` or `{items: [...]}` (max 50). `account` and `repay_account` are PHP wallets |
 | PATCH | `/loans/<id>` | `{is_settled: true, settled_at?}` marks paid, `{is_settled: false}` undoes it; also `borrower`, `amount`, `date_lent`, `notes`, `remind_every_days`, `account`, `repay_account` |
-| PATCH | `/transactions/<id>` | Edit `{amount?, category?, date?, notes?, account?, fx_rate?}`. `amount` is the original amount. Returns `{before, after}` |
+| PATCH | `/transactions/<id>` | Edit `{amount?, category?, date?, notes?, account?, from_account?, fx_rate?}`. `amount` is the original amount. Returns `{before, after}` |
 | PATCH | `/categories/<name>` | `{name?}` renames a custom category (built-ins cannot be renamed; a taken name is `409`). `{kind?}` sets the kind of any expense category, including built-ins |
 | POST | `/bills` | `{name, due_day, amount?, remind_days_before?, notes?, is_active?}` or `{items: [...]}` (max 50) |
 | PATCH | `/bills/<id>` | `{name?, due_day?, amount?, remind_days_before?, notes?, is_active?}` (`amount: null` clears it). Returns `{before, after}` |
@@ -103,11 +103,18 @@ Notes:
   and the entry goes to the active wallet named Maya, else Cash, else none. Leave
   currency out and it uses the wallet's currency, or PHP when there is no
   wallet. A currency that does not match the wallet is `400`.
+- Money moved from your own wallet (e.g. buffer top-up from MariBank): send `from_account` with the wallet it came from.
+  `from_account` or `from_account_id` is a name or id, resolved like `account`.
+  It is only allowed on income (`400` otherwise). The source must exist, belong to you, be active,
+  use the same currency as the destination, and not be the destination. A destination
+  wallet is required; omitting `account` still applies the Maya, else Cash, default first.
+  `null` clears it. Changing the entry to an expense clears it. Payloads that omit it are unchanged.
 - `amount` is what moved in that currency (`original_amount`). `income` and
   `expense` stay the PHP value: `round(amount × fx_rate, 2)`. PHP uses
   `fx_rate` 1. Any other currency requires `fx_rate` (PHP per 1 unit). The
   API never guesses a rate. Sending one also stores it as the latest rate.
-- Each transaction response adds `account` (wallet name or null), `currency`,
+- Each transaction response adds `account` (wallet name or null), `from_account_id`,
+  `from_account` (source wallet name or null), `currency`,
   `original_amount`, `fx_rate` and `amount_php`. `amount` is still the PHP figure.
 - `breakdown` is `{income, spending, saved, adjustments, left}`. Savings and
   investments count as saved, Reconciliation as an adjustment, and `left` is
