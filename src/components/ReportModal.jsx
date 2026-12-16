@@ -3,6 +3,9 @@ import { FileText, X } from 'lucide-react'
 import { formatPeso, monthLabel, todayISO } from '../lib/utils'
 import { categoryBg } from '../lib/constants'
 import { formatMoney, kindOf, planRows, reportCategory, summarize } from '../lib/ledger'
+import { useLedger } from '../lib/useLedger'
+import { useAuth } from '../contexts/AuthContext.jsx'
+import { monthRange } from '../lib/utils'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -269,9 +272,9 @@ export function buildMonthReportHtml({
       phpOfEntry: (entry) => entry.income
     })}
     ${categorySection({
-      heading: 'Expenses',
+      heading: expensesOnly ? 'Expenses' : 'Expenses & allocations',
       rows: visibleExpense,
-      totalLabel: 'Total Expenses',
+      totalLabel: expensesOnly ? 'Total Expenses' : 'Total expenses & allocations',
       amountClass: 'text-expense expense-val',
       side: 'expense',
       kinds,
@@ -413,4 +416,16 @@ export default function ReportModal({ txs, year, month, wallets, transfers, kind
       </div>
     </div>
   )
+}
+
+// A purchase can draw on allocations from earlier months.
+export function TransactionReport({ year, month, onClose, ...props }) {
+  const { user } = useAuth()
+  const { transactions, transfers, wallets, kinds, loading, error } = useLedger(user.id)
+  const { start, end } = monthRange(year, month)
+  const within = t => t.date >= start && t.date < end
+  if (loading) return <p role="status">Loading report…</p>
+  if (error) return <p role="alert">Could not load the report. <button onClick={onClose}>Close</button></p>
+  return <ReportModal {...props} onClose={onClose} year={year} month={month} wallets={wallets} kinds={kinds}
+    txs={transactions.filter(within)} transfers={transfers.filter(within)} />
 }

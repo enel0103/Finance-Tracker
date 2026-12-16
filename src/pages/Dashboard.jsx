@@ -21,6 +21,7 @@ import { formatPeso, monthRange, todayISO } from '../lib/utils'
 import {
   bufferSummary as computeBufferSummary,
   formatMoney,
+  kindOf,
   reportCategory,
   round2,
   summarize,
@@ -43,6 +44,7 @@ export default function Dashboard() {
   const { notify } = useConfirm()
   const { allIncome, allExpense } = useCategories()
   const navigate = useNavigate()
+  const [detail, setDetail] = useState(null)
   const [showSpending, setShowSpending] = useState(false)
   const now = new Date()
   const [year, setYear] = useState(now.getFullYear())
@@ -76,6 +78,8 @@ export default function Dashboard() {
     let income = 0
     let expense = 0
     const byCategory = Object.create(null)
+    const saved = new Map()
+    let voo = 0
     txs.forEach((t) => {
       const inc = Number(t.income) || 0
       const exp = Number(t.expense) || 0
@@ -84,10 +88,14 @@ export default function Dashboard() {
       const cat = reportCategory(t)
       if (!byCategory[cat]) byCategory[cat] = { income: 0, expense: 0 }
       byCategory[cat].income += inc
-      byCategory[cat].expense += exp
+      if (exp && (t.plan_action === 'save' || kindOf(t.category, kinds) === 'savings')) {
+        const name = t.voo ? 'VOO · Wise USD' : cat
+        if (t.voo) voo += t.original_amount
+        saved.set(name, round2((saved.get(name) || 0) + exp))
+      } else byCategory[cat].expense += exp
     })
     return {
-      availableMoney: income, expense, net: monthSummary.left, byCategory,
+      availableMoney: income, expense, net: monthSummary.left, byCategory, saved, voo: round2(voo),
       positiveAdjustments: round2(income - monthSummary.income),
       negativeAdjustments: round2(expense - monthSummary.spending - monthSummary.saved)
     }
@@ -102,7 +110,14 @@ export default function Dashboard() {
     .map(cat => ({ cat, amount: totals.byCategory[cat]?.[side] || 0 }))
     .filter(row => row.amount > 0)
   const incomeRows = categoryRows(allIncome, 'income')
+  const expenses = round2(totals.expense - monthSummary.saved)
+  const { saved, voo } = totals
+  const savingsRows = Array.from(saved, ([cat, amount]) => ({ cat, amount }))
   const expenseRows = categoryRows(allExpense, 'expense')
+  const largest = [...expenseRows].filter(row => kindOf(row.cat, kinds) !== 'excluded')
+    .sort((a, b) => b.amount - a.amount).slice(0, 2)
+  const otherSpending = round2(monthSummary.spending - largest.reduce((sum, row) => sum + row.amount, 0))
+  const toggleDetail = name => setDetail(current => current === name ? null : name)
 
   const efCurrent = efBase + efDeposits
   const efPercent = efTarget > 0 ? Math.min(100, (efCurrent / efTarget) * 100) : 0
@@ -191,62 +206,79 @@ export default function Dashboard() {
         <MonthSelector
           year={year}
           month={month}
-          onChange={(y, m) => { setYear(y); setMonth(m) }}
+          onChange={(y, m) => { setYear(y); setMonth(m); setDetail(null) }}
         />
       </div>
 
       {plan && <PaycheckPanel plan={plan} />}
-      {/* Summary cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <section aria-label="Monthly overview" className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         <SummaryCard
-          label="Income"
-          sublabel="New money earned"
-          value={monthSummary.earned}
+          label="Funds in"
+          value={totals.availableMoney}
           icon={<TrendingUp className="w-5 h-5" />}
           accent="text-income bg-income/10"
+          lines={[
+            { label: 'Earned', value: monthSummary.earned },
+            { label: 'Own funds', value: monthSummary.funding },
+            { label: 'Repaid', value: monthSummary.repaid },
+            { label: 'Carried in', value: monthSummary.carried },
+            { label: 'Adjustments', value: totals.positiveAdjustments }
+          ].filter(line => line.value > 0)}
           actionLabel="Add income"
           onClick={() => navigate('/transactions', {
             state: { quickAdd: { category: 'Salary', year, month } }
           })}
         />
         <SummaryCard
-          label={plan ? "Funds in" : "Available"}
-          sublabel="All funds in this month"
-          lines={[
-            { label: 'Own funds', value: monthSummary.funding },
-            { label: 'Repaid', value: monthSummary.repaid },
-            { label: 'Carried in', value: monthSummary.carried },
-            { label: 'Adjustments', value: totals.positiveAdjustments }
-          ].filter(line => line.value > 0)}
-          value={totals.availableMoney}
-          icon={<Wallet className="w-5 h-5" />}
-          accent="text-savings bg-savings/10"
-        />
-        <SummaryCard
           label="Expenses"
-          sublabel="Spending and amounts set aside"
-          value={totals.expense}
+          value={expenses}
           icon={<TrendingDown className="w-5 h-5" />}
           accent="text-expense bg-expense/10"
+          lines={[
+            ...largest.map(row => ({ label: row.cat, value: row.amount })),
+            ...(otherSpending > 0
+              ? [{ label: 'Other', value: otherSpending }]
+              : []),
+            ...(totals.negativeAdjustments > 0 ? [{ label: 'Adjustments', value: totals.negativeAdjustments }] : [])
+          ]}
           actionLabel="See spending"
           onClick={() => setShowSpending(true)}
-          lines={[
-            { label: 'Spending', value: monthSummary.spending },
-            { label: 'Saved', value: monthSummary.saved },
-            ...(totals.negativeAdjustments > 0
-              ? [{ label: 'Adjustments', value: totals.negativeAdjustments }]
-              : []),
-          ]}
+        />
+        <SummaryCard
+          label="Investments & Savings"
+          value={monthSummary.saved}
+          icon={<PiggyBank className="w-5 h-5" />}
+          accent="text-savings bg-savings/10"
+          lines={voo ? [
+            { label: 'VOO ' + formatMoney(voo, 'USD', { decimals: Number.isInteger(voo) ? 0 : 2 }), value: saved.get('VOO · Wise USD') },
+            { label: 'Other', value: round2(monthSummary.saved - saved.get('VOO · Wise USD')) }
+          ].filter(line => line.value > 0) : []}
+          actionLabel={detail === 'saved' ? 'Hide breakdown' : 'See breakdown'}
+          expanded={detail === 'saved'}
+          onClick={() => toggleDetail('saved')}
         />
         <SummaryCard
           label={plan ? "Monthly remainder" : "Buffer"}
-          sublabel={plan ? "Funds in less expenses across all wallets" : "Available − Expenses (remaining)"}
           value={totals.net}
-          icon={<PiggyBank className="w-5 h-5" />}
+          icon={<Wallet className="w-5 h-5" />}
           accent={totals.net >= 0 ? 'text-emerald-500 bg-emerald-500/10' : 'text-expense bg-expense/10'}
           highlight
+          sublabel="After expenses and allocations"
+          actionLabel={detail === 'month' ? 'Hide calculation' : 'See calculation'}
+          expanded={detail === 'month'}
+          onClick={() => toggleDetail('month')}
         />
-      </div>
+      </section>
+      {detail === 'saved' && (
+        <div className="space-y-2">
+          <CategoryList title="Investments & Savings by Category" rows={savingsRows} loading={loading} type="savings" />
+          {plan && <p className="text-sm text-slate-500">
+            Each Wise payday sets aside up to $60 for VOO at the salary rate. The dollars stay in Wise.
+            Log a purchase from Wise USD under Investments with “VOO” in the notes to use the reserve once.
+          </p>}
+        </div>
+      )}
+      {detail === 'month' && <MonthBreakdown summary={monthSummary} />}
 
       {showSpending && (
         <ReportModal
@@ -263,7 +295,6 @@ export default function Dashboard() {
         />
       )}
 
-      <MonthBreakdown summary={monthSummary} />
 
       {activeWallets.length === 0 && (
         <div>
@@ -450,7 +481,7 @@ export default function Dashboard() {
   )
 }
 
-function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick, actionLabel, lines }) {
+function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick, actionLabel, lines, expanded }) {
   // Cards with an onClick render as a real button so they work with keyboard
   // and screen readers, and get a hover state + "action ›" hint.
   const Tag = onClick ? 'button' : 'div'
@@ -458,29 +489,30 @@ function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick,
     <Tag
       type={onClick ? 'button' : undefined}
       onClick={onClick}
-      className={`card p-4 sm:p-5 text-left w-full ${highlight ? 'ring-1 ring-emerald-500/20' : ''} ${
+      aria-expanded={expanded}
+      className={`card !p-3 sm:!p-5 flex flex-col min-w-0 text-left w-full ${highlight ? 'ring-1 ring-emerald-500/20' : ''} ${
         onClick
           ? 'group cursor-pointer transition hover:border-emerald-500/40 hover:shadow-md active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500'
           : ''
       }`}
     >
-      <div className="flex items-center justify-between mb-3">
+      <div className="flex w-full items-center justify-between gap-1 min-h-10 mb-2">
         <div>
-          <div className="text-xs uppercase tracking-wide text-slate-500 font-semibold">{label}</div>
-          {sublabel && <div className="text-[10px] text-slate-400 mt-0.5">{sublabel}</div>}
+          <div className="text-[10px] sm:text-xs uppercase tracking-wide text-slate-500 font-semibold">{label}</div>
         </div>
-        <div className={`p-2 rounded-lg ${accent}`}>{icon}</div>
+        <div className={`p-1 sm:p-2 rounded-lg ${accent}`}>{icon}</div>
       </div>
       {/* Half-width cards on phones: text-2xl overflows them even at five digits,
           and seven-digit amounts (₱1,000,000.00+) need one size smaller still. */}
-      <div className={`${formatPeso(value).length > 11 ? 'text-lg' : 'text-xl'} sm:text-2xl font-bold tabular-nums ${value < 0 ? 'text-expense' : ''}`}>
+      <div className={`${formatPeso(value).length > 11 ? 'text-sm' : 'text-lg'} sm:text-xl xl:text-2xl max-w-full break-words font-bold tabular-nums ${value < 0 ? 'text-expense' : ''}`}>
         {formatPeso(value)}
       </div>
+      {sublabel && <div className="text-xs text-slate-500 mt-2">{sublabel}</div>}
       {lines?.length > 0 && (
-        <ul className="mt-2 space-y-0.5">
+        <ul className="mt-2 space-y-0.5 w-full">
           {lines.map((line) => (
-            <li key={line.label} className="flex items-baseline justify-between gap-2 text-[11px] text-slate-500 min-w-0">
-              <span className="truncate">{line.label}</span>
+            <li key={line.label} className="flex flex-wrap items-baseline justify-between gap-x-1 text-[11px] text-slate-500 min-w-0">
+              <span className="truncate max-w-full">{line.label}</span>
               <span className={`shrink-0 tabular-nums font-medium ${line.value < 0 ? 'text-expense' : 'text-slate-700 dark:text-slate-200'}`}>
                 {formatPeso(line.value)}
               </span>
@@ -489,7 +521,7 @@ function SummaryCard({ label, sublabel, value, icon, accent, highlight, onClick,
         </ul>
       )}
       {onClick && actionLabel && (
-        <div className="mt-2 flex items-center gap-0.5 text-xs font-medium text-slate-400 group-hover:text-emerald-500 transition-colors">
+        <div className="mt-auto pt-3 flex items-center gap-0.5 text-xs font-medium text-slate-400 group-hover:text-emerald-500 transition-colors">
           {actionLabel}
           <ChevronRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
         </div>
@@ -657,7 +689,7 @@ function CategoryList({ title, rows, loading, type }) {
                 </div>
                 <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
-                    className={`h-full ${type === 'income' ? 'bg-income' : 'bg-expense'}`}
+                    className={`h-full ${type === 'income' ? 'bg-income' : type === 'savings' ? 'bg-savings' : 'bg-expense'}`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>

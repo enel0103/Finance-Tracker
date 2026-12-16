@@ -2,6 +2,7 @@ import { useEffect, useState, useReducer } from 'react'
 import { supabase } from './supabase'
 import { fetchAll } from './fetchAll'
 import { fetchWallets, planRows } from './ledger'
+import { budgetEntries } from './allocations'
 import { markSynced, useRefresh } from './useRefresh'
 
 const empty = { transactions: [], transfers: [], wallets: [], rows: [], kinds: {}, rates: {}, settings: {} }
@@ -11,7 +12,7 @@ const empty = { transactions: [], transfers: [], wallets: [], rows: [], kinds: {
 export async function loadLedger(userId) {
   const read = table => fetchAll(() => supabase.from(table).select('*', { count: 'exact' })
     .eq('user_id', userId).order('date', { ascending: false }))
-  const [transactions, transfers, wallets, prefs] = await Promise.all([
+  const [entries, transfers, wallets, prefs] = await Promise.all([
     read('transactions'), read('transfers'), fetchWallets(userId, { includeInactive: true }),
     supabase.from('settings').select('key,value').eq('user_id', userId)
       .in('key', ['category_kinds', 'fx_rates', 'emergency_fund_target', 'emergency_fund_current', 'paycheck_plan'])
@@ -20,6 +21,8 @@ export async function loadLedger(userId) {
   const settings = Object.fromEntries(prefs.data.map(row => [row.key, row.value]))
   try { settings.paycheck_plan = JSON.parse(settings.paycheck_plan || '{}') || {} }
   catch { settings.paycheck_plan = {} }
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date())
+  const transactions = budgetEntries(entries, transfers, wallets, today)
   return {
     transactions, transfers, wallets, settings, rows: planRows(transactions, wallets, transfers),
     kinds: JSON.parse(settings.category_kinds || '{}') || {}, rates: JSON.parse(settings.fx_rates || '{}') || {}

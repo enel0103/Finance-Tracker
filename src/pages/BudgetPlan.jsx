@@ -5,7 +5,7 @@ import { supabase } from '../lib/supabase'
 import { formatPeso, monthRange } from '../lib/utils'
 import { fetchAll } from '../lib/fetchAll'
 import { markSynced, useRefresh } from '../lib/useRefresh'
-import { planRows, fetchWallets } from '../lib/ledger'
+import { loadLedger } from '../lib/useLedger'
 import { categoryBg, isIncomeCategory } from '../lib/constants'
 import MonthSelector from '../components/MonthSelector.jsx'
 import { useAuth } from '../contexts/AuthContext.jsx'
@@ -60,27 +60,22 @@ export default function BudgetPlan() {
   const load = async () => {
     const revision = ++latestRead.current
     const { start, end } = monthRange(year, month)
-    const monthly = table => fetchAll(() => supabase.from(table).select('*', { count: 'exact' })
-      .eq('user_id', user.id).gte('date', start).lt('date', end))
     try {
-      const [targets, txs, transfers, wallets, prefs] = await Promise.all([
+      const [targets, { rows, wallets, settings }] = await Promise.all([
         fetchAll(() => supabase.from('budget').select('*', { count: 'exact' }).eq('user_id', user.id)),
-        monthly('transactions'), monthly('transfers'), fetchWallets(user.id, { includeInactive: true }),
-        supabase.from('settings').select('value').eq('user_id', user.id).eq('key', 'paycheck_plan').maybeSingle()
+        loadLedger(user.id)
       ])
       if (revision !== latestRead.current) return
       const map = Object.create(null)
-      for (const t of planRows(txs, wallets, transfers)) {
+      for (const t of rows) {
+        if (t.date < start || t.date >= end) continue
         if (t.from_account_id || t.plan_action === 'release') continue
         const cat = t.category || 'Misc'
         map[cat] ??= { income: 0, expense: 0 }
         map[cat].income += Number(t.income) || 0
         map[cat].expense += Number(t.expense) || 0
       }
-      if (prefs.error) throw prefs.error
-      let plan
-      try { plan = JSON.parse(prefs.data?.value || '{}') } catch { plan = {} }
-      setFortnight(paycheckWallets(wallets) ? mayaBudget(plan) : null)
+      setFortnight(paycheckWallets(wallets) ? mayaBudget(settings.paycheck_plan) : null)
       setBudgets(targets)
       setActuals(map)
       setLoadError(false)

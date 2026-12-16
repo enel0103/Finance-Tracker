@@ -1,5 +1,4 @@
 import { paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
-import { fetchAll } from '../lib/fetchAll'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Plus, Trash2, Receipt, Pencil, Check, X, Tags, Settings2, RotateCcw, FileText, CheckSquare } from 'lucide-react'
@@ -22,7 +21,7 @@ import {
   PROTECTED_CATEGORIES
 } from '../lib/constants'
 import MonthSelector from '../components/MonthSelector.jsx'
-import ReportModal from '../components/ReportModal.jsx'
+import { TransactionReport } from '../components/ReportModal.jsx'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
@@ -139,18 +138,6 @@ export default function Transactions() {
   }, [])
 
   const [showReport, setShowReport] = useState(false)
-  const [reportTransfers, setReportTransfers] = useState([])
-  async function openReport() {
-    const { start, end } = monthRange(year, month)
-    try {
-      const transfers = await fetchAll(() => supabase.from('transfers').select('*', { count: 'exact' })
-        .eq('user_id', user.id).gte('date', start).lt('date', end).order('date'))
-      setReportTransfers(transfers)
-      setShowReport(true)
-    } catch (error) {
-      await notify({ title: 'Could not load transfers', message: error.message, tone: 'danger' })
-    }
-  }
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState(() => new Set())
   const [bulkDeleting, setBulkDeleting] = useState(false)
@@ -452,7 +439,7 @@ export default function Transactions() {
         </div>
         <div className="flex items-center gap-1 sm:gap-2 sm:order-last">
           <button
-            onClick={openReport}
+            onClick={() => setShowReport(true)}
             className="btn-ghost h-10 sm:h-auto"
             title="Monthly report"
             aria-label="Monthly report"
@@ -531,8 +518,7 @@ export default function Transactions() {
       )}
 
       {showReport && (
-        <ReportModal
-          txs={txs} wallets={wallets} transfers={reportTransfers}
+        <TransactionReport
           year={year}
           month={month}
           allIncome={allIncome}
