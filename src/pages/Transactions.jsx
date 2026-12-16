@@ -1,3 +1,5 @@
+import { paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
+import { fetchAll } from '../lib/fetchAll'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Plus, Trash2, Receipt, Pencil, Check, X, Tags, Settings2, RotateCcw, FileText, CheckSquare } from 'lucide-react'
@@ -62,9 +64,11 @@ export default function Transactions() {
     ...(draft?.form || {})
   }))
   const activeWallets = wallets.filter((w) => w.is_active)
+  const roles = paycheckWallets(activeWallets)
+  const suggestedWallet = roles && (form.category === 'Salary' ? roles.usd : roles.maya)
   const formWalletId = (form.account_id && wallets.some((w) => w.id === form.account_id))
     ? form.account_id
-    : (defaultWalletId(activeWallets) || '')
+    : (suggestedWallet?.id || defaultWalletId(activeWallets) || '')
   const formCurrency = walletCurrency(wallets, formWalletId)
   const formIsIncome = isIncomeCat(form.category)
 
@@ -135,6 +139,18 @@ export default function Transactions() {
   }, [])
 
   const [showReport, setShowReport] = useState(false)
+  const [reportTransfers, setReportTransfers] = useState([])
+  async function openReport() {
+    const { start, end } = monthRange(year, month)
+    try {
+      const transfers = await fetchAll(() => supabase.from('transfers').select('*', { count: 'exact' })
+        .eq('user_id', user.id).gte('date', start).lt('date', end).order('date'))
+      setReportTransfers(transfers)
+      setShowReport(true)
+    } catch (error) {
+      await notify({ title: 'Could not load transfers', message: error.message, tone: 'danger' })
+    }
+  }
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState(() => new Set())
   const [bulkDeleting, setBulkDeleting] = useState(false)
@@ -197,7 +213,7 @@ export default function Transactions() {
     setForm((prev) => {
       const prevId = (prev.account_id && wallets.some((w) => w.id === prev.account_id))
         ? prev.account_id
-        : (defaultWalletId(wallets.filter((w) => w.is_active)) || '')
+        : formWalletId
       const prevCur = walletCurrency(wallets, prevId)
       const nextCur = walletCurrency(wallets, id)
       let fx_rate = prev.fx_rate || ''
@@ -247,9 +263,9 @@ export default function Transactions() {
       category: form.category,
       amount: '',
       notes: '',
-      account_id: formWalletId,
+      account_id: roles ? '' : formWalletId,
       from_account_id: '',
-      fx_rate: formCurrency === 'PHP' ? '' : form.fx_rate
+      fx_rate: roles || formCurrency === 'PHP' ? '' : form.fx_rate
     })
     setShowForm(false)
     load()
@@ -436,7 +452,7 @@ export default function Transactions() {
         </div>
         <div className="flex items-center gap-1 sm:gap-2 sm:order-last">
           <button
-            onClick={() => setShowReport(true)}
+            onClick={openReport}
             className="btn-ghost h-10 sm:h-auto"
             title="Monthly report"
             aria-label="Monthly report"
@@ -516,7 +532,7 @@ export default function Transactions() {
 
       {showReport && (
         <ReportModal
-          txs={txs}
+          txs={txs} wallets={wallets} transfers={reportTransfers}
           year={year}
           month={month}
           allIncome={allIncome}

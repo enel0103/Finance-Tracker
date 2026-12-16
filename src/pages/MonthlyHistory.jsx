@@ -1,158 +1,40 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { History, TrendingUp, TrendingDown, Wallet, PiggyBank, FileText, Download } from 'lucide-react'
-import { supabase } from '../lib/supabase'
-import { formatPeso, monthLabel, monthRange } from '../lib/utils'
-import { CARRYOVER_INCOME_CATEGORIES } from '../lib/constants'
-import { fetchCategoryKinds, fetchWallets, summarize } from '../lib/ledger'
+import { formatPeso, monthLabel } from '../lib/utils'
+import { planRows, summarize } from '../lib/ledger'
+import { paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
+import { useLedger } from '../lib/useLedger'
 import ReportModal, { downloadAllReports } from '../components/ReportModal.jsx'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
 import { useAuth } from '../contexts/AuthContext.jsx'
 
-// Date columns come back as YYYY-MM-DD. Read that calendar month, not UTC midnight.
-function yearMonthOf(dateStr) {
-  const match = /^(\d{4})-(\d{2})/.exec(String(dateStr ?? ''))
-  if (match) return { year: Number(match[1]), month: Number(match[2]) - 1 }
-  const d = new Date(dateStr)
-  if (Number.isNaN(d.getTime())) return { year: 1970, month: 0 }
-  return { year: d.getFullYear(), month: d.getMonth() }
-}
-
 export default function MonthlyHistory() {
   const { user } = useAuth()
-  const [txs, setTxs] = useState([])
-  const [kinds, setKinds] = useState({})
-  const [loading, setLoading] = useState(true)
   const { allIncome, allExpense } = useCategories()
+  const { transactions, transfers, kinds, wallets, loading, refreshing, error, reload } = useLedger(user.id)
+  const [reportKey, setReportKey] = useState(null)
 
-  const [report, setReport] = useState(null) // { year, month, txs }
-  const [reportLoading, setReportLoading] = useState(false)
-  const [downloading, setDownloading] = useState(false)
-
-  useEffect(() => {
-    let cancel = false
-    ;(async () => {
-      try {
-        const [txRes, categoryKinds] = await Promise.all([
-          supabase
-            .from('transactions')
-            .select('date, category, income, expense')
-            .order('date', { ascending: false }),
-          fetchCategoryKinds(user.id)
-        ])
-        if (cancel) return
-        if (!txRes.error) setTxs(txRes.data || [])
-        setKinds(categoryKinds || {})
-      } finally {
-        if (!cancel) setLoading(false)
-      }
-    })()
-    return () => { cancel = true }
-  }, [user.id])
-
-  const openReport = async (year, month) => {
-    setReportLoading(true)
-    const { start, end } = monthRange(year, month)
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .gte('date', start)
-      .lt('date', end)
-      .order('date', { ascending: false })
-    setReportLoading(false)
-    if (!error) setReport({ year, month, txs: data || [] })
-  }
-
-  const downloadAll = async () => {
-    if (downloading) return
-    setDownloading(true)
-    try {
-      const [txRes, transferRes, categoryKinds, wallets] = await Promise.all([
-        supabase.from('transactions').select('*').order('date', { ascending: true }),
-        supabase.from('transfers').select('*').order('date', { ascending: true }),
-        fetchCategoryKinds(user.id),
-        fetchWallets(user.id, { includeInactive: true }).then(
-          (rows) => rows,
-          () => []
-        )
-      ])
-      if (txRes.error) return
-      const transfersFailed = Boolean(transferRes.error)
-      const map = new Map()
-      const bucket = (date) => {
-        const { year, month } = yearMonthOf(date)
-        const key = `${year}-${month}`
-        if (!map.has(key)) map.set(key, { year, month, txs: [], transfers: [] })
-        return map.get(key)
-      }
-      ;(txRes.data || []).forEach((tx) => bucket(tx.date).txs.push(tx))
-      if (!transfersFailed) {
-        ;(transferRes.data || []).forEach((transfer) => bucket(transfer.date).transfers.push(transfer))
-      }
-      const months = Array.from(map.values())
-        .filter((item) => item.txs.length > 0 || item.transfers.length > 0)
-        .sort((a, b) => a.year - b.year || a.month - b.month)
-      months.forEach((item) => {
-        item.txs.sort((a, b) => String(b.date).localeCompare(String(a.date)))
-      })
-      if (!months.length) return
-      downloadAllReports({
-        months,
-        allIncome,
-        allExpense,
-        kinds: categoryKinds || {},
-        wallets: wallets || [],
-        transfersFailed
-      })
-    } finally {
-      setDownloading(false)
-    }
-  }
-
+  // The cards, modal and printable export all use the same completed pages.
   const months = useMemo(() => {
     const map = new Map()
-    txs.forEach((t) => {
-      const { year, month } = yearMonthOf(t.date)
-      const key = `${year}-${month}`
+    const bucket = ({ date }) => {
+      const key = date.slice(0, 7)
       if (!map.has(key)) {
-        map.set(key, {
-          year,
-          month,
-          income: 0,
-          generatedBuffer: 0,
-          claimedBuffer: 0,
-          rows: []
-        })
+        const [year, month] = key.split('-').map(Number)
+        map.set(key, { key, year, month: month - 1, txs: [], transfers: [] })
       }
-      const m = map.get(key)
-      const income = Number(t.income) || 0
-      const expense = Number(t.expense) || 0
-      const isCarryover = income > 0 && CARRYOVER_INCOME_CATEGORIES.includes(t.category)
-      m.income += income
-      m.rows.push(t)
-      if (isCarryover) {
-        m.claimedBuffer += income
-      } else {
-        m.generatedBuffer += income - expense
-      }
-    })
-    return Array.from(map.values()).map((m) => {
-      const summary = summarize(m.rows, kinds)
-      return {
-        year: m.year,
-        month: m.month,
-        income: m.income,
-        generatedBuffer: m.generatedBuffer,
-        claimedBuffer: m.claimedBuffer,
-        spending: summary.spending,
-        saved: summary.saved,
-        adjustments: summary.adjustments
-      }
-    }).sort((a, b) => {
-      if (a.year !== b.year) return b.year - a.year
-      return b.month - a.month
-    })
-  }, [txs, kinds])
+      return map.get(key)
+    }
+    for (const t of transactions) bucket(t).txs.push(t)
+    for (const t of transfers) bucket(t).transfers.push(t)
+    return Array.from(map.values()).map(m => ({
+      ...m, ...summarize(planRows(m.txs, wallets, m.transfers), kinds)
+    })).sort((a, b) => b.key.localeCompare(a.key))
+  }, [transactions, transfers, wallets, kinds])
+  const report = months.find(m => m.key === reportKey)
+  const downloadAll = () => downloadAllReports({ months, allIncome, allExpense, kinds, wallets })
 
+  if (error) return <div role="alert" className="card">Could not sync history. <button onClick={reload} className="underline">Retry</button></div>
   if (loading) {
     return <div className="card text-sm text-slate-500">Loading…</div>
   }
@@ -167,11 +49,11 @@ export default function MonthlyHistory() {
         {months.length > 0 && (
           <button
             onClick={downloadAll}
-            disabled={downloading}
+            disabled={refreshing}
             className="btn bg-emerald-600 text-white hover:bg-emerald-700 text-sm shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
-            {downloading ? 'Preparing…' : 'Download all'}
+            Download all
           </button>
         )}
       </div>
@@ -187,17 +69,15 @@ export default function MonthlyHistory() {
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {months.map((m) => {
-            const net = m.generatedBuffer
-            const baseIncome = m.income - m.claimedBuffer
-            const available = baseIncome + m.claimedBuffer
-            const savingsRate = baseIncome > 0 ? (net / baseIncome) * 100 : 0
+            const net = m.left
+            const savingsRate = m.earned > 0 ? (m.saved / m.earned) * 100 : 0
             return (
               <div key={`${m.year}-${m.month}`} className="card">
                 <div className="flex items-center justify-between mb-4">
                   <h3 className="font-semibold">{monthLabel(m.year, m.month)}</h3>
                   <span
                     className={`pill text-xs ${
-                      net >= 0
+                      savingsRate >= 0
                         ? 'bg-income/15 text-income'
                         : 'bg-expense/15 text-expense'
                     }`}
@@ -210,16 +90,17 @@ export default function MonthlyHistory() {
                   <Row
                     icon={<TrendingUp className="w-3.5 h-3.5 text-income" />}
                     label="Income"
-                    value={baseIncome}
+                    value={m.earned}
                     color="text-income"
                   />
-                  {m.claimedBuffer > 0 && (
-                    <Row
-                      icon={<Wallet className="w-3.5 h-3.5 text-savings" />}
-                      label="Available"
-                      value={available}
-                      color="text-savings"
-                    />
+                  {m.funding > 0 && (
+                    <Row icon={<Wallet className="w-3.5 h-3.5" />} label="Own funds released" value={m.funding} color="text-savings" />
+                  )}
+                  {m.repaid > 0 && (
+                    <Row icon={<Wallet className="w-3.5 h-3.5" />} label="Loans repaid" value={m.repaid} color="text-savings" />
+                  )}
+                  {m.carried > 0 && (
+                    <Row icon={<Wallet className="w-3.5 h-3.5" />} label="Carried in" value={m.carried} color="text-savings" />
                   )}
                   <Row
                     icon={<TrendingDown className="w-3.5 h-3.5 text-expense" />}
@@ -244,25 +125,18 @@ export default function MonthlyHistory() {
                   <div className="pt-2 mt-2 border-t border-slate-200 dark:border-slate-800">
                     <Row
                       icon={<PiggyBank className="w-3.5 h-3.5" />}
-                      label="Buffer"
+                      label={paycheckWallets(wallets) ? "Monthly remainder" : "Buffer"}
                       value={net}
                       color={net >= 0 ? 'text-emerald-500' : 'text-expense'}
                       bold
                     />
-                    <p className="text-[10px] text-slate-400 mt-1">
-                      New leftover, excluding carried-in money
-                    </p>
-                    {m.claimedBuffer > 0 && (
-                      <p className="text-[10px] text-emerald-500 mt-1">
-                        Includes past buffer: {formatPeso(m.claimedBuffer)}
-                      </p>
-                    )}
+
                   </div>
                 </div>
 
                 <div className="mt-4">
                   <div className="text-xs text-slate-500 mb-1.5 flex justify-between">
-                    <span>Savings rate</span>
+                    <span>Saved as a share of income</span>
                     <span>{savingsRate.toFixed(1)}%</span>
                   </div>
                   <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
@@ -274,12 +148,11 @@ export default function MonthlyHistory() {
                 </div>
 
                 <button
-                  onClick={() => openReport(m.year, m.month)}
-                  disabled={reportLoading}
+                  onClick={() => setReportKey(m.key)}
                   className="btn-ghost w-full mt-4 text-sm justify-center"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  {reportLoading ? 'Loading…' : 'View Report'}
+                  View Report
                 </button>
               </div>
             )
@@ -290,11 +163,14 @@ export default function MonthlyHistory() {
       {report && (
         <ReportModal
           txs={report.txs}
+          transfers={report.transfers}
+          wallets={wallets}
+          kinds={kinds}
           year={report.year}
           month={report.month}
           allIncome={allIncome}
           allExpense={allExpense}
-          onClose={() => setReport(null)}
+          onClose={() => setReportKey(null)}
         />
       )}
     </div>

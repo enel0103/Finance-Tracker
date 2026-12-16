@@ -1,15 +1,12 @@
 import { precacheAndRoute, cleanupOutdatedCaches } from 'workbox-precaching'
-import { registerRoute, NavigationRoute } from 'workbox-routing'
-import { NetworkFirst, CacheFirst } from 'workbox-strategies'
 
 cleanupOutdatedCaches()
 precacheAndRoute(self.__WB_MANIFEST)
 
-// Cache API calls with network-first
-registerRoute(
-  ({ url }) => url.hostname.includes('supabase'),
-  new NetworkFirst({ cacheName: 'supabase-cache', networkTimeoutSeconds: 5 })
-)
+// Only precache app assets. Never present an old balance as a fresh response.
+self.addEventListener('activate', event => {
+  event.waitUntil(caches.delete('supabase-cache'))
+})
 
 // Allow the Settings page to trigger an immediate SW update
 self.addEventListener('message', (event) => {

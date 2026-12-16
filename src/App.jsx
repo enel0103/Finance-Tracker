@@ -16,14 +16,14 @@ import { CategoriesProvider } from './contexts/CategoriesContext.jsx'
 
 export default function App() {
   const { user, loading } = useAuth()
-  const [seeded, setSeeded] = useState(false)
+  const [seeded, setSeeded] = useState(null)
+  const userId = user?.id
 
   useEffect(() => {
-    if (user) {
-      setSeeded(false)
-      ensureSeed(user.id).finally(() => setSeeded(true))
-    }
-  }, [user])
+    let active = true
+    if (userId) ensureSeed(userId).finally(() => { if (active) setSeeded(userId) })
+    return () => { active = false }
+  }, [userId])
 
   if (loading) {
     return (
@@ -37,7 +37,7 @@ export default function App() {
     return <Login />
   }
 
-  if (!seeded) {
+  if (seeded !== userId) {
     return (
       <div className="min-h-screen flex items-center justify-center text-slate-400">
         Setting up your account…
@@ -46,7 +46,7 @@ export default function App() {
   }
 
   return (
-    <CategoriesProvider>
+    <CategoriesProvider key={userId}>
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />

@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { FileText, X } from 'lucide-react'
-import { formatPeso, monthLabel, monthRange, todayISO } from '../lib/utils'
+import { formatPeso, monthLabel, todayISO } from '../lib/utils'
 import { categoryBg } from '../lib/constants'
-import { fetchCategoryKinds, fetchWallets, formatMoney, kindOf, summarize } from '../lib/ledger'
-import { supabase } from '../lib/supabase'
-import { useAuth } from '../contexts/AuthContext.jsx'
+import { formatMoney, kindOf, planRows, reportCategory, summarize } from '../lib/ledger'
+import { useCategories } from '../contexts/CategoriesContext.jsx'
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
@@ -138,7 +137,8 @@ function transfersSection(transfers, wallets) {
     const fromCur = currencyOf(transfer.from_account_id)
     const toCur = currencyOf(transfer.to_account_id)
     const fee = Number(transfer.fee_amount) || 0
-    const notes = [transfer.notes, fee > 0 ? `Fee ${formatMoney(fee, fromCur)}` : ''].filter(Boolean).join(' · ') || '—'
+    const plan = transfer.plan_action === 'save' ? 'Set aside for savings' : transfer.plan_action === 'release' ? 'Released to plan' : ''
+    const notes = [plan, transfer.notes, fee > 0 ? `Fee ${formatMoney(fee, fromCur)}` : ''].filter(Boolean).join(' · ') || '—'
     const route = `${nameOf(transfer.from_account_id)} → ${nameOf(transfer.to_account_id)}`
     const amounts = `${formatMoney(transfer.from_amount, fromCur)} → ${formatMoney(transfer.to_amount, toCur)}`
     return `<tr>
@@ -151,7 +151,7 @@ function transfersSection(transfers, wallets) {
 
   return `<div class="section mb-4">
     <h2 class="text-xs uppercase tracking-wide text-slate-500 font-semibold mb-2 pb-1 border-b border-slate-200 dark:border-slate-700">Transfers</h2>
-    <p class="transfer-note text-xs text-slate-500 mb-2">moved between wallets; not income or spending</p>
+    <p class="transfer-note text-xs text-slate-500 mb-2">Wallet movements appear here. Only transfers marked for the monthly plan change its allocations.</p>
     <div class="overflow-x-auto">
       <table class="w-full text-sm">
         <thead>
@@ -185,10 +185,11 @@ export function buildMonthReportHtml({
   const expensesOnly = view === 'expenses'
   const label = monthLabel(year, month)
   const title = expensesOnly ? 'Spending Report' : 'Finance Report'
-  const byCategory = {}
-
-  txs.forEach((tx) => {
-    const cat = tx.category || 'Misc'
+  const byCategory = Object.create(null)
+  const rows = planRows(txs, wallets, transfers || [])
+  rows.forEach((tx) => {
+    if (expensesOnly && (tx.plan_action || kindOf(tx.category, kinds) !== 'spending')) return
+    const cat = reportCategory(tx)
     if (!byCategory[cat]) byCategory[cat] = { income: 0, expense: 0, entries: [] }
     byCategory[cat].income += Number(tx.income) || 0
     byCategory[cat].expense += Number(tx.expense) || 0
@@ -225,7 +226,7 @@ export function buildMonthReportHtml({
   const visibleIncome = hideExcluded(incomeRows, 'income')
   const visibleExpense = hideExcluded(expenseRows, 'expense')
 
-  const lines = summarize(txs, kinds)
+  const lines = summarize(rows, kinds)
   const spentAll = expenseRows.reduce((sum, row) => sum + row.amount, 0)
   const shareOf = (amount) => (spentAll > 0 ? `${((amount / spentAll) * 100).toFixed(1)}%` : '')
   // Full-view lines come from summarize() on every row, so the adjustments
@@ -237,28 +238,31 @@ export function buildMonthReportHtml({
         { label: 'Biggest', text: expenseRows[0] ? `${expenseRows[0].cat} · ${shareOf(expenseRows[0].amount)}` : '—', cls: '' }
       ]
     : [
-        { label: 'Income', text: formatPeso(lines.income), cls: 'text-income income-val' },
+        { label: 'Income', text: formatPeso(lines.earned), cls: 'text-income income-val' },
+        ...(lines.funding ? [{ label: 'Own funds', text: formatPeso(lines.funding), cls: 'text-savings' }] : []),
+        ...(lines.repaid ? [{ label: 'Loans repaid', text: formatPeso(lines.repaid), cls: 'text-savings' }] : []),
+        ...(lines.carried ? [{ label: 'Carried in', text: formatPeso(lines.carried), cls: 'text-savings' }] : []),
         { label: 'Spending', text: formatPeso(lines.spending), cls: 'text-expense expense-val' },
         { label: 'Saved', text: formatPeso(lines.saved), cls: 'text-savings savings-val' },
         { label: 'Adjustments', text: formatPeso(lines.adjustments), cls: 'text-slate-500 adjust-val' },
         { label: 'Left', text: formatPeso(lines.left), cls: lines.left >= 0 ? 'text-emerald-500 income-val' : 'text-expense expense-val' }
       ]
 
-  const transferHtml = Array.isArray(transfers) && showTransfers && transfers.length > 0
+  const transferHtml = !expensesOnly && Array.isArray(transfers) && showTransfers && transfers.length > 0
     ? transfersSection(transfers, wallets)
     : ''
 
   let emptyNote = ''
   if (expensesOnly && expenseRows.length === 0) emptyNote = 'No expenses for this month.'
-  else if (!expensesOnly && txs.length === 0 && !transferHtml) emptyNote = 'No transactions for this month.'
+  else if (!expensesOnly && rows.length === 0 && !transferHtml) emptyNote = 'No transactions for this month.'
 
   return `<h1 style="font-size:20px;font-weight:700">${esc(title)}</h1>
     <div class="subtitle" style="color:#64748b;font-size:12px;margin-bottom:16px">${esc(label)}</div>
     ${summaryCards(summary)}
     ${expensesOnly ? '' : categorySection({
-      heading: 'Income',
+      heading: 'Funds in',
       rows: visibleIncome,
-      totalLabel: 'Total Income',
+      totalLabel: 'Total funds in',
       amountClass: 'text-income income-val',
       side: 'income',
       kinds,
@@ -289,12 +293,13 @@ export function printReportDocument(title, bodyHtml) {
   setTimeout(() => { win.print(); win.close() }, 300)
 }
 
-function overviewTable(months, kinds) {
+function overviewTable(months, kinds, wallets) {
   const rows = months.map((item) => {
-    const lines = summarize(item.txs || [], kinds)
+    const lines = summarize(planRows(item.txs, wallets, item.transfers), kinds)
     return `<tr>
       <td class="py-1 px-2">${esc(monthLabel(item.year, item.month))}</td>
-      <td class="right py-1 px-2">${esc(formatPeso(lines.income))}</td>
+      <td class="right py-1 px-2">${esc(formatPeso(lines.earned))}</td>
+      <td class="right py-1 px-2">${esc(formatPeso(lines.funding + lines.repaid + lines.carried))}</td>
       <td class="right py-1 px-2">${esc(formatPeso(lines.spending))}</td>
       <td class="right py-1 px-2">${esc(formatPeso(lines.saved))}</td>
       <td class="right py-1 px-2">${esc(formatPeso(lines.adjustments))}</td>
@@ -312,6 +317,7 @@ function overviewTable(months, kinds) {
           <tr class="text-xs text-slate-400">
             <th class="text-left py-1 px-2 font-medium">Month</th>
             <th class="right text-right py-1 px-2 font-medium">Income</th>
+            <th class="right text-right py-1 px-2 font-medium">Other funds in</th>
             <th class="right text-right py-1 px-2 font-medium">Spending</th>
             <th class="right text-right py-1 px-2 font-medium">Saved</th>
             <th class="right text-right py-1 px-2 font-medium">Adjustments</th>
@@ -340,64 +346,22 @@ export function downloadAllReports({ months = [], allIncome, allExpense, kinds =
     showTransfers: true,
     view: 'full'
   })}</div>`).join('')
-  printReportDocument(`yutori-all-reports-${todayISO()}`, overviewTable(ordered, kinds) + sections)
+  printReportDocument(`yutori-all-reports-${todayISO()}`, overviewTable(ordered, kinds, wallets) + sections)
 }
 
 // view="expenses" shows only spending, biggest category first with its share
 // of the total. The default "full" view is the monthly income + expense report.
-export default function ReportModal({ txs, year, month, allIncome, allExpense, onClose, view = 'full' }) {
-  const { user } = useAuth()
+export default function ReportModal({ txs, year, month, wallets, transfers, kinds, allIncome, allExpense, onClose, view = 'full' }) {
+  const categories = useCategories()
   const label = monthLabel(year, month)
   const expensesOnly = view === 'expenses'
   const [showAdjustments, setShowAdjustments] = useState(true)
   const [showTransfers, setShowTransfers] = useState(true)
-  const [meta, setMeta] = useState(null)
-
-  useEffect(() => {
-    let cancel = false
-    setMeta(null)
-    ;(async () => {
-      const { start, end } = monthRange(year, month)
-      try {
-        const [kinds, walletResult, transferResult] = await Promise.all([
-          fetchCategoryKinds(user.id),
-          fetchWallets(user.id, { includeInactive: true }).then(
-            (wallets) => wallets,
-            () => []
-          ),
-          supabase.from('transfers').select('*').gte('date', start).lt('date', end).order('date', { ascending: true })
-        ])
-        if (cancel) return
-        setMeta({
-          kinds: kinds || {},
-          wallets: walletResult || [],
-          transfers: transferResult.error ? null : (transferResult.data || [])
-        })
-      } catch {
-        if (!cancel) setMeta({ kinds: {}, wallets: [], transfers: null })
-      }
-    })()
-    return () => { cancel = true }
-  }, [user.id, year, month])
-
-  const html = useMemo(() => {
-    if (!meta) return ''
-    return buildMonthReportHtml({
-      txs,
-      year,
-      month,
-      allIncome,
-      allExpense,
-      kinds: meta.kinds,
-      wallets: meta.wallets,
-      transfers: meta.transfers,
-      showAdjustments,
-      showTransfers,
-      view
-    })
-  }, [meta, txs, year, month, allIncome, allExpense, showAdjustments, showTransfers, view])
-
-  const hasTransfers = Array.isArray(meta?.transfers) && meta.transfers.length > 0
+  const html = useMemo(() => buildMonthReportHtml({
+    txs, year, month, allIncome, allExpense, kinds: kinds ?? categories.kinds,
+    wallets, transfers, showAdjustments, showTransfers, view
+  }), [txs, year, month, allIncome, allExpense, kinds, categories.kinds, wallets, transfers, showAdjustments, showTransfers, view])
+  const hasTransfers = !expensesOnly && transfers.length > 0
   const docTitle = `${expensesOnly ? 'Spending Report' : 'Finance Report'} – ${label}`
 
   return (
@@ -409,7 +373,7 @@ export default function ReportModal({ txs, year, month, allIncome, allExpense, o
             <h2 className="font-semibold">{expensesOnly ? 'Spending' : 'Monthly Report'} — {label}</h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+            {!expensesOnly && <label className="inline-flex items-center gap-1.5 text-xs text-slate-500">
               <input
                 type="checkbox"
                 className="accent-emerald-600"
@@ -417,7 +381,7 @@ export default function ReportModal({ txs, year, month, allIncome, allExpense, o
                 onChange={(e) => setShowAdjustments(e.target.checked)}
               />
               Show adjustments
-            </label>
+            </label>}
             {hasTransfers && (
               <label className="inline-flex items-center gap-1.5 text-xs text-slate-500">
                 <input
@@ -444,11 +408,7 @@ export default function ReportModal({ txs, year, month, allIncome, allExpense, o
         </div>
 
         <div className="p-4 overflow-y-auto max-h-[75vh]">
-          {meta ? (
-            <div id="report-print-area" dangerouslySetInnerHTML={{ __html: html }} />
-          ) : (
-            <div className="text-sm text-slate-500 text-center py-8">Loading…</div>
-          )}
+          <div id="report-print-area" dangerouslySetInnerHTML={{ __html: html }} />
         </div>
       </div>
     </div>

@@ -1,3 +1,4 @@
+import { paycheckWallets, wiseRate } from '../../supabase/functions/_shared/paycheck.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeftRight, Check, Pencil, Plus, Scale, Wallet, X } from 'lucide-react'
 import { supabase } from '../lib/supabase'
@@ -91,8 +92,9 @@ function priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, type
   const feeN = round2(Number(fee) || 0)
   const same = fromW.currency === toW.currency
   const bookInfo = bookRateOf(fromW, rates)
-  let book = bookInfo.rate
-  let bookSource = bookInfo.source
+  const executed = wiseRate(fromW, toW, sentN, recvN, feeN)
+  let book = executed ?? bookInfo.rate
+  let bookSource = executed ? 'deal' : bookInfo.source
   const needsFromRate = fromW.currency !== 'PHP' && book == null
   if (needsFromRate && Number(typedFrom) > 0) {
     book = Number(typedFrom)
@@ -508,9 +510,11 @@ function WalletForm({ userId, initial, onSave, onToggleActive, onCancel }) {
 
 function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesChanged, onCancel }) {
   const active = wallets.filter((w) => w.is_active)
-  const [fromId, setFromId] = useState(initial?.from_account_id || active[0]?.id || '')
+  const roles = paycheckWallets(active)
+  const [fromId, setFromId] = useState(initial?.from_account_id || roles?.hub.id || active[0]?.id || '')
   const [toId, setToId] = useState(() => {
     if (initial?.to_account_id) return initial.to_account_id
+    if (roles) return roles.maya.id
     const first = active[0]?.id
     return active.find((w) => w.id !== first)?.id || ''
   })
@@ -611,9 +615,9 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
     <form onSubmit={handleSubmit} className="space-y-3">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
-          <label className="label">From</label>
+          <label htmlFor="transfer-from" className="label">From</label>
           <select
-            className="input"
+            id="transfer-from" className="input"
             required
             value={fromId}
             onChange={(e) => {
@@ -634,9 +638,9 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
           </select>
         </div>
         <div>
-          <label className="label">To</label>
+          <label htmlFor="transfer-to" className="label">To</label>
           <select
-            className="input"
+            id="transfer-to" className="input"
             required
             value={toId}
             onChange={(e) => setToId(e.target.value)}
@@ -650,38 +654,38 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
           </select>
         </div>
         <div>
-          <label className="label">Amount sent{fromW ? ` (${fromW.currency})` : ''} *</label>
+          <label htmlFor="transfer-sent" className="label">Amount sent{fromW ? ` (${fromW.currency})` : ''} *</label>
           <input
             type="number"
             required
             min="0"
             step="0.01"
-            className="input"
+            id="transfer-sent" className="input"
             placeholder="0.00"
             value={sent}
             onChange={(e) => setSent(e.target.value)}
           />
         </div>
         <div>
-          <label className="label">Amount received{toW ? ` (${toW.currency})` : ''} *</label>
+          <label htmlFor="transfer-received" className="label">Amount received{toW ? ` (${toW.currency})` : ''} *</label>
           <input
             type="number"
             required
             min="0"
             step="0.01"
-            className="input"
+            id="transfer-received" className="input"
             placeholder="0.00"
             value={received}
             onChange={(e) => { setReceivedTouched(true); setReceived(e.target.value) }}
           />
         </div>
         <div>
-          <label className="label">Fee{fromW ? ` (${fromW.currency})` : ''}</label>
+          <label htmlFor="transfer-fee" className="label">Fee{fromW ? ` (${fromW.currency})` : ''}</label>
           <input
             type="number"
             min="0"
             step="0.01"
-            className="input"
+            id="transfer-fee" className="input"
             value={fee}
             onChange={(e) => setFee(e.target.value)}
           />
@@ -997,6 +1001,7 @@ export default function Wallets() {
   }
 
   const active = wallets.filter((w) => w.is_active)
+  const roles = paycheckWallets(active)
   const inactive = wallets.filter((w) => !w.is_active)
   const totals = walletTotals(active, rates)
   const savingsEstimate = active.some((w) => {
@@ -1144,6 +1149,7 @@ export default function Wallets() {
                 <WalletCard
                   key={w.id}
                   wallet={w}
+                  roleLabel={w.id === roles?.maya.id ? 'Main spending wallet' : w.id === roles?.hub.id ? 'Buffer savings' : null}
                   rates={rates}
                   onEdit={() => setWalletModal({ wallet: w })}
                   onReconcile={() => setReconcileWallet(w)}
@@ -1342,7 +1348,7 @@ export default function Wallets() {
   )
 }
 
-function WalletCard({ wallet, rates, muted, onEdit, onReconcile, onReactivate }) {
+function WalletCard({ wallet, roleLabel, rates, muted, onEdit, onReconcile, onReactivate }) {
   const value = walletPhp(wallet, rates)
   return (
     <div className={`card p-4 ${muted ? 'opacity-60' : ''}`}>
@@ -1355,7 +1361,7 @@ function WalletCard({ wallet, rates, muted, onEdit, onReconcile, onReactivate })
                 ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                 : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
             }`}>
-              {wallet.kind === 'savings' ? 'Savings' : 'Spending'}
+              {roleLabel || (wallet.kind === 'savings' ? 'Savings' : 'Spending')}
             </span>
             {muted && (
               <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">Inactive</span>

@@ -13,25 +13,24 @@ import {
   ChevronRight
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
+import { paycheckFlow } from '../../supabase/functions/_shared/paycheck.ts'
+import PaycheckPanel from '../components/PaycheckPanel'
 import ReportModal from '../components/ReportModal.jsx'
 import { supabase } from '../lib/supabase'
 import { formatPeso, monthRange, todayISO } from '../lib/utils'
 import {
-  fetchRates,
-  fetchWallets,
+  bufferSummary as computeBufferSummary,
   formatMoney,
-  isSavingsAdjustment,
+  reportCategory,
+  round2,
   summarize,
   walletPhp,
   walletTotals
 } from '../lib/ledger'
 import {
-  BUFFER_CARRYOVER_CATEGORY,
-  CARRYOVER_INCOME_CATEGORIES,
-  categoryBg,
-  EXPENSE_CATEGORIES,
-  INCOME_CATEGORIES
+  BUFFER_CARRYOVER_CATEGORY, categoryBg
 } from '../lib/constants'
+import { loadLedger, useLedger } from '../lib/useLedger'
 import MonthSelector from '../components/MonthSelector.jsx'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
@@ -39,245 +38,80 @@ import { useConfirm } from '../contexts/ConfirmContext.jsx'
 
 const EF_WITHDRAWAL_CATEGORY = 'EF withdrawal'
 
-// Single source of truth for the carryover/buffer math.
-//
-// "Wallet" model: the amount you can carry into a new month is simply how much
-// money was physically left at the end of your most recent month with activity
-// — that month's (all income, including money carried in) minus its expenses.
-// You can't carry more than that, and you can't double-pull what you've already
-// claimed into the selected month. Money carried forward but left unspent stays
-// preserved (it becomes income that's still sitting there), so it never
-// multiplies and never silently shrinks.
-function computeBufferSummary(allTxs, year, month, savingsIds) {
-  const selectedIndex = year * 12 + month
-  const map = new Map()
-
-  allTxs.forEach((t) => {
-    // Skip before opening a month bucket, so a savings-only month does not
-    // become the latest month with a zero leftover.
-    if (isSavingsAdjustment(t, savingsIds)) return
-    const d = new Date(`${t.date}T00:00:00`)
-    const idx = d.getFullYear() * 12 + d.getMonth()
-    if (!map.has(idx)) map.set(idx, { index: idx, income: 0, expense: 0, claimedIn: 0 })
-    const stat = map.get(idx)
-    const income = Number(t.income) || 0
-    const expense = Number(t.expense) || 0
-    stat.income += income
-    stat.expense += expense
-    if (income > 0 && CARRYOVER_INCOME_CATEGORIES.includes(t.category)) {
-      stat.claimedIn += income
-    }
-  })
-
-  const selected = map.get(selectedIndex)
-  const selectedClaimed = selected ? selected.claimedIn : 0
-  // Newly generated buffer this month = regular income (excluding carried-in) − expenses.
-  const selectedGenerated = selected
-    ? (selected.income - selected.claimedIn) - selected.expense
-    : 0
-
-  // The most recent past month that actually had transactions.
-  const pastMonths = [...map.values()]
-    .filter((s) => s.index < selectedIndex)
-    .sort((a, b) => b.index - a.index)
-  const lastPast = pastMonths[0]
-  // What was physically left at the end of that month.
-  const lastRemaining = lastPast ? lastPast.income - lastPast.expense : 0
-  // Can't pull more than what's left, minus whatever was already pulled in here.
-  const availableFromPast = Math.max(0, lastRemaining - selectedClaimed)
-
-  return {
-    availableFromPast,
-    // Your real current leftover = the latest month's remaining money. If the
-    // selected month already has activity, use its own remaining; otherwise the
-    // last active month's.
-    allTimeAvailable: selected
-      ? selected.income - selected.expense
-      : Math.max(0, lastRemaining),
-    selectedGenerated,
-    selectedClaimed
-  }
-}
-
 export default function Dashboard() {
   const { user } = useAuth()
   const { notify } = useConfirm()
-  const { allIncome, allExpense, kinds } = useCategories()
+  const { allIncome, allExpense } = useCategories()
   const navigate = useNavigate()
   const [showSpending, setShowSpending] = useState(false)
   const now = new Date()
   const [year, setYear] = useState(now.getFullYear())
   const [month, setMonth] = useState(now.getMonth())
-  const [txs, setTxs] = useState([])
-  const [allTxs, setAllTxs] = useState([])
-  const [loading, setLoading] = useState(true)
+  const { transactions, transfers, rows, wallets, rates, kinds, settings, loading, refreshing, error, reload } = useLedger(user.id)
+  const { start, end } = monthRange(year, month)
+  const inMonth = row => row.date >= start && row.date < end
+  const txs = rows.filter(inMonth)
   const [carryDraft, setCarryDraft] = useState('')
   const [savingCarry, setSavingCarry] = useState(false)
   const claimingRef = useRef(false)
 
-  const [efBase, setEfBase] = useState(0)
-  const [efTarget, setEfTarget] = useState(0)
-  const [efDeposits, setEfDeposits] = useState(0)
+  const efBase = Number(settings.emergency_fund_current || 0)
+  const today = todayISO()
+  const plan = paycheckFlow(wallets, transactions,
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date()), settings.paycheck_plan)
+  const efTarget = Number(settings.emergency_fund_target ?? (plan ? 100000 : 0))
+  const efDeposits = useMemo(() => transactions.reduce((sum, t) => {
+    if (t.date > today) return sum
+    if (t.category === 'Emergency Fund') return sum + Number(t.expense || 0)
+    if (t.category === EF_WITHDRAWAL_CATEGORY) return sum - Number(t.income || 0)
+    return sum
+  }, 0), [transactions, today])
   const [editingEf, setEditingEf] = useState(false)
   const [efDraft, setEfDraft] = useState({ base: '', target: '' })
-  const [walletInfo, setWalletInfo] = useState({ status: 'loading', wallets: [], rates: {} })
-
-  const loadTxs = async () => {
-    setLoading(true)
-    const { start, end } = monthRange(year, month)
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .gte('date', start)
-      .lt('date', end)
-      .order('date', { ascending: false })
-    if (!error) setTxs(data || [])
-    setLoading(false)
-  }
-
-  const loadAllTxs = async () => {
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .order('date', { ascending: false })
-    if (!error) setAllTxs(data || [])
-  }
-
-  const loadEfDeposits = async () => {
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('category, income, expense')
-      .in('category', ['Emergency Fund', EF_WITHDRAWAL_CATEGORY])
-    if (!error) {
-      const net = (data || []).reduce((s, t) => {
-        if (t.category === 'Emergency Fund') return s + (Number(t.expense) || 0)
-        if (t.category === EF_WITHDRAWAL_CATEGORY) return s - (Number(t.income) || 0)
-        return s
-      }, 0)
-      setEfDeposits(net)
-    }
-  }
-
-  const loadSettings = async () => {
-    const { data } = await supabase
-      .from('settings')
-      .select('*')
-      .in('key', ['emergency_fund_current', 'emergency_fund_target'])
-    if (data) {
-      const cur = data.find((d) => d.key === 'emergency_fund_current')
-      const tgt = data.find((d) => d.key === 'emergency_fund_target')
-      setEfBase(Number(cur?.value || 0))
-      setEfTarget(Number(tgt?.value || 0))
-    }
-  }
-
-  useEffect(() => {
-    loadTxs()
-    loadEfDeposits()
-  }, [year, month])
-
-  useEffect(() => {
-    loadAllTxs()
-    loadSettings()
-  }, [])
-
-  useEffect(() => {
-    let cancelled = false
-    ;(async () => {
-      try {
-        const ws = await fetchWallets(user.id)
-        let rates = {}
-        try { rates = await fetchRates(user.id) } catch { rates = {} }
-        if (!cancelled) setWalletInfo({ status: 'ready', wallets: ws || [], rates: rates || {} })
-      } catch {
-        if (!cancelled) setWalletInfo({ status: 'hidden', wallets: [], rates: {} })
-      }
-    })()
-    return () => { cancelled = true }
-  }, [user.id])
-
-  // Savings wallets (active or not). A failed wallet fetch leaves this empty, so
-  // those rows keep counting until we know which wallets are savings.
-  const savingsIds = useMemo(() => {
-    const ids = new Set()
-    for (const w of walletInfo.wallets) {
-      if (w.kind === 'savings' && w.id) ids.add(w.id)
-    }
-    return ids
-  }, [walletInfo.wallets])
-
-  const totals = useMemo(() => {
+  const activeWallets = wallets.filter(w => w.is_active)
+  const savingsWallets = activeWallets.filter(w => w.kind === 'savings')
+  const bufferSummary = useMemo(() => computeBufferSummary(rows, year, month), [rows, year, month])
+  const monthSummary = summarize(txs, kinds)
+  const totals = (() => {
     let income = 0
     let expense = 0
-    const byCategory = {}
+    const byCategory = Object.create(null)
     txs.forEach((t) => {
-      if (isSavingsAdjustment(t, savingsIds)) return
       const inc = Number(t.income) || 0
       const exp = Number(t.expense) || 0
       income += inc
       expense += exp
-      const cat = t.category || 'Misc'
+      const cat = reportCategory(t)
       if (!byCategory[cat]) byCategory[cat] = { income: 0, expense: 0 }
       byCategory[cat].income += inc
       byCategory[cat].expense += exp
     })
-    const carryoverIncome = CARRYOVER_INCOME_CATEGORIES.reduce(
-      (sum, cat) => sum + (byCategory[cat]?.income || 0),
-      0
-    )
-    const regularIncome = income - carryoverIncome
-    const availableMoney = regularIncome + carryoverIncome
-    const newBuffer = regularIncome - expense
     return {
-      income,
-      regularIncome,
-      carryoverIncome,
-      availableMoney,
-      expense,
-      net: availableMoney - expense,
-      newBuffer,
-      byCategory
+      availableMoney: income, expense, net: monthSummary.left, byCategory,
+      positiveAdjustments: round2(income - monthSummary.income),
+      negativeAdjustments: round2(expense - monthSummary.spending - monthSummary.saved)
     }
-  }, [txs, savingsIds])
-
-  const bufferSummary = useMemo(
-    () => computeBufferSummary(allTxs, year, month, savingsIds),
-    [allTxs, year, month, savingsIds]
-  )
-
-  // Kind split for this month. left stays total income − total expense (same as totals.net).
-  const monthSummary = useMemo(
-    () => summarize(txs.filter((t) => !isSavingsAdjustment(t, savingsIds)), kinds),
-    [txs, kinds, savingsIds]
-  )
-
-  const savingsWallets = walletInfo.status === 'ready'
-    ? walletInfo.wallets.filter((w) => w.kind === 'savings')
-    : []
+  })()
 
   useEffect(() => {
     const amount = Math.max(0, bufferSummary.availableFromPast)
     setCarryDraft(amount > 0 ? amount.toFixed(2) : '')
   }, [bufferSummary.availableFromPast, year, month])
 
-  // Include carryover/system categories so claimed-buffer income still shows up.
-  const incomeCategoriesForDisplay = [
-    ...allIncome,
-    ...CARRYOVER_INCOME_CATEGORIES.filter((c) => !allIncome.includes(c))
-  ]
-  const incomeRows = incomeCategoriesForDisplay.map((c) => ({
-    cat: c,
-    amount: totals.byCategory[c]?.income || 0
-  })).filter((r) => r.amount > 0)
-
-  const expenseRows = allExpense.map((c) => ({
-    cat: c,
-    amount: totals.byCategory[c]?.expense || 0
-  })).filter((r) => r.amount > 0)
+  const categoryRows = (preferred, side) => [...new Set([...preferred, ...Object.keys(totals.byCategory)])]
+    .map(cat => ({ cat, amount: totals.byCategory[cat]?.[side] || 0 }))
+    .filter(row => row.amount > 0)
+  const incomeRows = categoryRows(allIncome, 'income')
+  const expenseRows = categoryRows(allExpense, 'expense')
 
   const efCurrent = efBase + efDeposits
   const efPercent = efTarget > 0 ? Math.min(100, (efCurrent / efTarget) * 100) : 0
-  const efThisMonth = (totals.byCategory['Emergency Fund']?.expense || 0) - (totals.byCategory[EF_WITHDRAWAL_CATEGORY]?.income || 0)
+  const efThisMonth = txs.reduce((sum, t) => {
+    if (t.date > today) return sum
+    if (t.category === 'Emergency Fund') return sum + Number(t.expense || 0)
+    if (t.category === EF_WITHDRAWAL_CATEGORY) return sum - Number(t.income || 0)
+    return sum
+  }, 0)
 
   const saveCarryover = async (e) => {
     e.preventDefault()
@@ -290,23 +124,15 @@ export default function Dashboard() {
     claimingRef.current = true
     setSavingCarry(true)
     try {
-      // Re-validate against FRESH data, not the (possibly stale) in-memory
-      // summary — this is what makes spamming the button safe. We recompute
-      // the true unclaimed leftover from the latest transactions right now.
-      const { data: fresh, error: fetchErr } = await supabase
-        .from('transactions')
-        .select('*')
-        .order('date', { ascending: false })
-      if (fetchErr) { await notify({ title: 'Something went wrong', message: 'Could not verify buffer: ' + fetchErr.message, tone: 'danger' }); return }
-
-      const available = computeBufferSummary(fresh || [], year, month, savingsIds).availableFromPast
+      const fresh = await loadLedger(user.id)
+      const available = computeBufferSummary(fresh.rows, year, month).availableFromPast
       if (amount > available + 0.009) {
         await notify({
           title: 'Amount too high',
           message: `You can only add up to ${formatPeso(available)} from your past buffer.`,
         })
         setCarryDraft(available > 0 ? available.toFixed(2) : '')
-        await Promise.all([loadTxs(), loadAllTxs()])
+        reload()
         return
       }
 
@@ -327,12 +153,13 @@ export default function Dashboard() {
         await notify({ title: 'Something went wrong', message: 'Failed to add buffer: ' + error.message, tone: 'danger' })
         return
       }
+    } catch (error) {
+      await notify({ title: 'Check available buffer', message: error.message, tone: 'danger' })
     } finally {
       setSavingCarry(false)
       claimingRef.current = false
+      reload()
     }
-
-    await Promise.all([loadTxs(), loadAllTxs()])
   }
 
   const startEditEf = () => {
@@ -342,20 +169,17 @@ export default function Dashboard() {
   const saveEf = async () => {
     const base = Number(efDraft.base) || 0
     const tgt = Number(efDraft.target) || 0
-    await Promise.all([
-      supabase.from('settings').upsert(
-        { key: 'emergency_fund_current', value: String(base), user_id: user.id },
-        { onConflict: 'user_id,key' }
-      ),
-      supabase.from('settings').upsert(
-        { key: 'emergency_fund_target', value: String(tgt), user_id: user.id },
-        { onConflict: 'user_id,key' }
-      )
-    ])
-    setEfBase(base)
-    setEfTarget(tgt)
+    const { error } = await supabase.from('settings').upsert([
+      { key: 'emergency_fund_current', value: String(base), user_id: user.id },
+      { key: 'emergency_fund_target', value: String(tgt), user_id: user.id }
+    ], { onConflict: 'user_id,key' })
+    if (error) return notify({ title: 'Could not save emergency fund', message: error.message, tone: 'danger' })
+    reload()
     setEditingEf(false)
   }
+
+  if (loading) return <div className="card text-sm">Loading balances…</div>
+  if (error) return <div role="alert" className="card">Could not sync balances. <button onClick={reload} className="underline">Retry</button></div>
 
   return (
     <div className="space-y-6">
@@ -371,12 +195,13 @@ export default function Dashboard() {
         />
       </div>
 
+      {plan && <PaycheckPanel plan={plan} />}
       {/* Summary cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <SummaryCard
           label="Income"
           sublabel="New money earned"
-          value={totals.regularIncome}
+          value={monthSummary.earned}
           icon={<TrendingUp className="w-5 h-5" />}
           accent="text-income bg-income/10"
           actionLabel="Add income"
@@ -385,31 +210,37 @@ export default function Dashboard() {
           })}
         />
         <SummaryCard
-          label="Available"
-          sublabel="Income + carried-over buffer"
+          label={plan ? "Funds in" : "Available"}
+          sublabel="All funds in this month"
+          lines={[
+            { label: 'Own funds', value: monthSummary.funding },
+            { label: 'Repaid', value: monthSummary.repaid },
+            { label: 'Carried in', value: monthSummary.carried },
+            { label: 'Adjustments', value: totals.positiveAdjustments }
+          ].filter(line => line.value > 0)}
           value={totals.availableMoney}
           icon={<Wallet className="w-5 h-5" />}
           accent="text-savings bg-savings/10"
         />
         <SummaryCard
           label="Expenses"
-          sublabel="Total spent this month"
+          sublabel="Spending and amounts set aside"
           value={totals.expense}
           icon={<TrendingDown className="w-5 h-5" />}
           accent="text-expense bg-expense/10"
-          actionLabel="See breakdown"
+          actionLabel="See spending"
           onClick={() => setShowSpending(true)}
           lines={[
             { label: 'Spending', value: monthSummary.spending },
             { label: 'Saved', value: monthSummary.saved },
-            ...(monthSummary.adjustments !== 0
-              ? [{ label: 'Adjustments', value: monthSummary.adjustments }]
+            ...(totals.negativeAdjustments > 0
+              ? [{ label: 'Adjustments', value: totals.negativeAdjustments }]
               : []),
           ]}
         />
         <SummaryCard
-          label="Buffer"
-          sublabel="Available − Expenses (remaining)"
+          label={plan ? "Monthly remainder" : "Buffer"}
+          sublabel={plan ? "Funds in less expenses across all wallets" : "Available − Expenses (remaining)"}
           value={totals.net}
           icon={<PiggyBank className="w-5 h-5" />}
           accent={totals.net >= 0 ? 'text-emerald-500 bg-emerald-500/10' : 'text-expense bg-expense/10'}
@@ -420,7 +251,10 @@ export default function Dashboard() {
       {showSpending && (
         <ReportModal
           view="expenses"
-          txs={txs}
+          txs={transactions.filter(inMonth)}
+          wallets={wallets}
+          transfers={transfers.filter(inMonth)}
+          kinds={kinds}
           year={year}
           month={month}
           allIncome={allIncome}
@@ -431,7 +265,7 @@ export default function Dashboard() {
 
       <MonthBreakdown summary={monthSummary} />
 
-      {walletInfo.status === 'ready' && walletInfo.wallets.length === 0 && (
+      {activeWallets.length === 0 && (
         <div>
           <button
             type="button"
@@ -442,15 +276,15 @@ export default function Dashboard() {
           </button>
         </div>
       )}
-      {walletInfo.status === 'ready' && walletInfo.wallets.length > 0 && (
+      {activeWallets.length > 0 && (
         <WalletsCard
-          wallets={walletInfo.wallets}
-          rates={walletInfo.rates}
+          wallets={activeWallets}
+          rates={rates}
           onOpen={() => navigate('/wallets')}
         />
       )}
 
-      <div className="card">
+      {!plan && <div className="card">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
           <div className="flex items-start gap-3 min-w-0">
             <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-500">
@@ -469,15 +303,15 @@ export default function Dashboard() {
                 />
                 <BufferStat
                   label="Last month's leftover"
-                  value={bufferSummary.allTimeAvailable}
+                  value={bufferSummary.lastMonth}
                 />
                 <BufferStat
                   label="Added this month"
                   value={bufferSummary.selectedClaimed}
                 />
                 <BufferStat
-                  label="Usable this month"
-                  value={totals.availableMoney}
+                  label="Remaining this month"
+                  value={totals.net}
                 />
               </div>
             </div>
@@ -500,7 +334,7 @@ export default function Dashboard() {
               <div className="flex items-end">
                 <button
                   type="submit"
-                  disabled={savingCarry || bufferSummary.availableFromPast <= 0}
+                  disabled={savingCarry || refreshing || bufferSummary.availableFromPast <= 0}
                   className="btn-primary w-full sm:w-auto"
                 >
                   <PlusCircle className="w-4 h-4" />
@@ -510,11 +344,11 @@ export default function Dashboard() {
             </div>
           </form>
         </div>
-      </div>
+      </div>}
 
       {/* By category */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <CategoryList title="Income by Category" rows={incomeRows} loading={loading} type="income" />
+        <CategoryList title="Funds in by Category" rows={incomeRows} loading={loading} type="income" />
         <CategoryList title="Expenses by Category" rows={expenseRows} loading={loading} type="expense" />
       </div>
 
@@ -609,7 +443,7 @@ export default function Dashboard() {
         </div>
       </div>
       {savingsWallets.length > 0 && (
-        <SavingsCard wallets={walletInfo.wallets} rates={walletInfo.rates} />
+        <SavingsCard wallets={activeWallets} rates={rates} />
       )}
       </div>
     </div>
@@ -677,7 +511,10 @@ function BufferStat({ label, value, strong }) {
 
 function MonthBreakdown({ summary }) {
   const rows = [
-    { label: 'Income', value: summary.income },
+    { label: 'Income', value: summary.earned },
+    ...(summary.funding ? [{ label: 'Own funds released', value: summary.funding }] : []),
+    ...(summary.repaid ? [{ label: 'Loans repaid', value: summary.repaid }] : []),
+    ...(summary.carried ? [{ label: 'Carried in', value: summary.carried }] : []),
     { label: 'Spending', value: summary.spending },
     { label: 'Saved', value: summary.saved, hint: 'savings, investments, emergency fund' },
   ]

@@ -1,6 +1,7 @@
 import { Outlet, NavLink, useLocation } from 'react-router-dom'
 import { LayoutDashboard, Receipt, Wallet, WalletCards, History, Wallet2, LogOut, Settings as SettingsIcon, Bell, HandCoins } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext.jsx'
+import { useSyncStatus } from '../lib/useRefresh'
 
 const NAV = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -29,6 +30,7 @@ export default function Layout() {
     ? 'Settings'
     : NAV.find((n) => n.to === location.pathname)?.label || 'Dashboard'
   const { user, signOut } = useAuth()
+  const { online, last } = useSyncStatus()
 
   return (
     <div className="min-h-screen flex">
@@ -139,6 +141,15 @@ export default function Layout() {
         </header>
 
         <div className="flex-1 px-4 md:px-8 py-6 pb-[calc(6rem_+_env(safe-area-inset-bottom))] md:pb-8 max-w-6xl w-full mx-auto">
+          {!online ? (
+            <div role="status" className="mb-3 text-sm text-amber-600 dark:text-amber-400">
+              Offline · Balances may be outdated. Reconnect before saving.
+            </div>
+          ) : last && location.pathname !== '/settings' ? (
+            <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
+              Last sync <time dateTime={last.toISOString()}>{last.toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time>
+            </p>
+          ) : null}
           <Outlet />
         </div>
       </main>

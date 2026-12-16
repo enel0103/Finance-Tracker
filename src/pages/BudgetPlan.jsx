@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useState, useRef } from 'react'
+import { mayaBudget, paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
 import { Wallet, Pencil, Check, X, Sparkles, RotateCcw, Plus } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { formatPeso, monthRange } from '../lib/utils'
+import { fetchAll } from '../lib/fetchAll'
+import { markSynced, useRefresh } from '../lib/useRefresh'
+import { planRows, fetchWallets } from '../lib/ledger'
 import { categoryBg, isIncomeCategory } from '../lib/constants'
 import MonthSelector from '../components/MonthSelector.jsx'
 import { useAuth } from '../contexts/AuthContext.jsx'
@@ -29,11 +33,13 @@ const KIND_OPTIONS = [
 
 export default function BudgetPlan() {
   const { user } = useAuth()
-  const { allIncome, allExpense, kindOf, setCategoryKind, addCategory } = useCategories()
+  const { allIncome, allExpense, kindOf, setCategoryKind, addCategory,
+    loading: categoryLoading, error: categoryError, refresh: refreshCategories } = useCategories()
   const { confirm, notify } = useConfirm()
   const now = new Date()
   const [year, setYear] = useState(now.getFullYear())
   const [month, setMonth] = useState(now.getMonth())
+  const [fortnight, setFortnight] = useState(null)
   const [budgets, setBudgets] = useState([])
   const [actuals, setActuals] = useState({})
   const [loading, setLoading] = useState(true)
@@ -48,28 +54,49 @@ export default function BudgetPlan() {
   const [addError, setAddError] = useState('')
   const inputRef = useRef(null)
 
+  const refresh = useRefresh()
+  const [loadError, setLoadError] = useState(false)
+  const latestRead = useRef(0)
   const load = async () => {
-    setLoading(true)
+    const revision = ++latestRead.current
     const { start, end } = monthRange(year, month)
-    const [bRes, tRes] = await Promise.all([
-      supabase.from('budget').select('*').eq('user_id', user.id),
-      supabase.from('transactions').select('*').gte('date', start).lt('date', end)
-    ])
-    if (!bRes.error) setBudgets(bRes.data || [])
-    if (!tRes.error) {
-      const map = {}
-      ;(tRes.data || []).forEach((t) => {
+    const monthly = table => fetchAll(() => supabase.from(table).select('*', { count: 'exact' })
+      .eq('user_id', user.id).gte('date', start).lt('date', end))
+    try {
+      const [targets, txs, transfers, wallets, prefs] = await Promise.all([
+        fetchAll(() => supabase.from('budget').select('*', { count: 'exact' }).eq('user_id', user.id)),
+        monthly('transactions'), monthly('transfers'), fetchWallets(user.id, { includeInactive: true }),
+        supabase.from('settings').select('value').eq('user_id', user.id).eq('key', 'paycheck_plan').maybeSingle()
+      ])
+      if (revision !== latestRead.current) return
+      const map = Object.create(null)
+      for (const t of planRows(txs, wallets, transfers)) {
+        if (t.from_account_id || t.plan_action === 'release') continue
         const cat = t.category || 'Misc'
-        if (!map[cat]) map[cat] = { income: 0, expense: 0 }
+        map[cat] ??= { income: 0, expense: 0 }
         map[cat].income += Number(t.income) || 0
         map[cat].expense += Number(t.expense) || 0
-      })
+      }
+      if (prefs.error) throw prefs.error
+      let plan
+      try { plan = JSON.parse(prefs.data?.value || '{}') } catch { plan = {} }
+      setFortnight(paycheckWallets(wallets) ? mayaBudget(plan) : null)
+      setBudgets(targets)
       setActuals(map)
+      setLoadError(false)
+      markSynced()
+    } catch {
+      if (revision === latestRead.current) setLoadError(true)
+    } finally {
+      if (revision === latestRead.current) setLoading(false)
     }
-    setLoading(false)
   }
 
-  useEffect(() => { load() }, [year, month])
+  useEffect(() => { setLoading(true) }, [year, month])
+  useEffect(() => {
+    load()
+    return () => { ++latestRead.current }
+  }, [year, month, user.id, refresh])
 
   const getBudgeted = (cat) => Number(budgets.find((b) => b.category === cat)?.amount) || 0
 
@@ -88,13 +115,12 @@ export default function BudgetPlan() {
       .from('budget')
       .upsert({ category: cat, amount: amt, user_id: user.id }, { onConflict: 'user_id,category' })
     setSaving(false)
-    if (!error) {
-      setBudgets((prev) => {
+    if (error) return notify({ title: 'Could not save budget', message: error.message, tone: 'danger' })
+    setBudgets((prev) => {
         const exists = prev.some((b) => b.category === cat)
         if (exists) return prev.map((b) => b.category === cat ? { ...b, amount: amt } : b)
         return [...prev, { category: cat, amount: amt, user_id: user.id }]
-      })
-    }
+    })
     setEditingCat(null)
   }
 
@@ -144,15 +170,21 @@ export default function BudgetPlan() {
       })
       return
     }
+    const targets = allExpense.filter(c => Object.hasOwn(SUGGESTIONS,c)).map(category => ({
+      user_id: user.id, category, amount: Math.round(totalIncome * SUGGESTIONS[category])
+    }))
+    const allocated = targets.reduce((sum, t) => sum + t.amount, 0)
+    const ok = await confirm({
+      title: 'Apply suggested targets?',
+      message: targets.map(t => t.category + ' ' + formatPeso(t.amount)).join(', ') +
+        '. Total ' + formatPeso(allocated) + '. This replaces these shared targets across all months. Other targets stay unchanged.',
+      confirmText: 'Apply'
+    })
+    if (!ok) return
     setSuggesting(true)
-
-    for (const cat of allExpense.filter((c) => SUGGESTIONS[c] !== undefined)) {
-      const amt = Math.round(totalIncome * SUGGESTIONS[cat])
-      await supabase
-        .from('budget')
-        .upsert({ category: cat, amount: amt, user_id: user.id }, { onConflict: 'user_id,category' })
-    }
-    await load()
+    const { error } = await supabase.from('budget').upsert(targets, { onConflict: 'user_id,category' })
+    if (error) await notify({ title: 'Could not apply suggestions', message: error.message, tone: 'danger' })
+    else await load()
     setSuggesting(false)
   }
 
@@ -164,7 +196,8 @@ export default function BudgetPlan() {
       tone: 'danger',
     })
     if (!ok) return
-    await supabase.from('budget').delete().eq('user_id', user.id)
+    const { error } = await supabase.from('budget').delete().eq('user_id', user.id)
+    if (error) return notify({ title: 'Could not reset budget', message: error.message, tone: 'danger' })
     setBudgets([])
   }
 
@@ -186,21 +219,24 @@ export default function BudgetPlan() {
   const totalIncomeBudget = incomeRows.reduce((s, r) => s + r.budgeted, 0)
   const totalExpenseBudget = expenseRows.reduce((s, r) => s + r.budgeted, 0)
   const allocatedPct = totalIncomeBudget > 0
-    ? Math.min(100, (totalExpenseBudget / totalIncomeBudget) * 100)
+    ? (totalExpenseBudget / totalIncomeBudget) * 100
     : 0
 
+  if (loadError || categoryError) return <div role="alert" className="card">Could not sync the budget. {categoryError} <button onClick={() => { refreshCategories(); load() }} className="underline">Retry</button></div>
+  if (categoryLoading) return <div className="card text-sm">Loading categories…</div>
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Budget Plan</h1>
-          <p className="text-sm text-slate-500">Set monthly targets and track how you're doing</p>
+          <p className="text-sm text-slate-500">Targets apply to every month. Actual amounts follow the selected month.</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <MonthSelector year={year} month={month} onChange={(y, m) => { setYear(y); setMonth(m) }} />
         </div>
       </div>
 
+      {fortnight != null && <MayaTarget amount={fortnight} userId={user.id} reload={load} />}
       {/* Suggestion banner */}
       <div className="card flex flex-wrap items-center justify-between gap-3 bg-emerald-50 dark:bg-emerald-500/5 border-emerald-200 dark:border-emerald-800">
         <div className="flex items-start gap-3">
@@ -208,8 +244,7 @@ export default function BudgetPlan() {
           <div>
             <div className="text-sm font-medium text-emerald-800 dark:text-emerald-300">Smart budget suggestions</div>
             <div className="text-xs text-emerald-700 dark:text-emerald-400 mt-0.5">
-              Set your income target first, then tap Suggest — we'll fill in a sensible split
-              (50% needs · 20% savings/invest · 30% wants).
+              Preview targets based on your planned income. With all default categories, the suggestions allocate 80% and leave 20% flexible.
             </div>
           </div>
         </div>
@@ -249,7 +284,7 @@ export default function BudgetPlan() {
             />
           </div>
           {allocatedPct > 100 && (
-            <p className="text-xs text-expense">Your expense budgets exceed your income target.</p>
+            <p className="text-xs text-expense">{formatPeso(totalExpenseBudget - totalIncomeBudget)} over your income target.</p>
           )}
         </div>
       )}
@@ -481,5 +516,46 @@ function BudgetSection({ title, rows, editingCat, editValue, saving, inputRef,
       </ul>
       {footer}
     </div>
+  )
+}
+
+function MayaTarget({ amount, userId, reload }) {
+  const [editing, setEditing] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function save(event) {
+    event.preventDefault()
+    const target = Number(new FormData(event.currentTarget).get('target'))
+    setBusy(true)
+    setError('')
+    try {
+      const { error } = await supabase.from('settings').upsert({
+        user_id: userId, key: 'paycheck_plan', value: JSON.stringify({ maya_fortnight_php: target })
+      }, { onConflict: 'user_id,key' })
+      if (error) throw error
+      await reload()
+      setEditing(false)
+    } catch (e) {
+      setError(e.message || 'Could not save the Maya budget.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="card text-sm space-y-2" aria-label="Maya budget">
+      <h2 className="font-semibold">Maya · every two weeks</h2>
+      <p>Track spending for 14 days from payday across all categories. This target is separate from monthly totals. Saving it moves no money.</p>
+      {editing ? <form onSubmit={save} className="flex items-end flex-wrap gap-2">
+        <label>Two-week amount (PHP)
+          <input name="target" className="input" type="number" required min="0" step="0.01" defaultValue={amount} />
+        </label>
+        <button className="btn-primary" disabled={busy}>Save target</button>
+        <button type="button" className="btn-ghost" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
+        {error && <p role="alert">{error}</p>}
+      </form> : <div className="flex items-center gap-3">
+        <strong className="text-lg">{formatPeso(amount)}</strong>
+        <button className="btn-ghost" onClick={() => { setError(''); setEditing(true) }}>Edit target</button>
+      </div>}
+    </section>
   )
 }

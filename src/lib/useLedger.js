@@ -1,0 +1,46 @@
+import { useEffect, useState, useReducer } from 'react'
+import { supabase } from './supabase'
+import { fetchAll } from './fetchAll'
+import { fetchWallets, planRows } from './ledger'
+import { markSynced, useRefresh } from './useRefresh'
+
+const empty = { transactions: [], transfers: [], wallets: [], rows: [], kinds: {}, rates: {}, settings: {} }
+
+// Load related rows together. Do not publish partial figures before the
+// inactive accounts, transfers and category definitions have been read.
+export async function loadLedger(userId) {
+  const read = table => fetchAll(() => supabase.from(table).select('*', { count: 'exact' })
+    .eq('user_id', userId).order('date', { ascending: false }))
+  const [transactions, transfers, wallets, prefs] = await Promise.all([
+    read('transactions'), read('transfers'), fetchWallets(userId, { includeInactive: true }),
+    supabase.from('settings').select('key,value').eq('user_id', userId)
+      .in('key', ['category_kinds', 'fx_rates', 'emergency_fund_target', 'emergency_fund_current', 'paycheck_plan'])
+  ])
+  if (prefs.error) throw prefs.error
+  const settings = Object.fromEntries(prefs.data.map(row => [row.key, row.value]))
+  try { settings.paycheck_plan = JSON.parse(settings.paycheck_plan || '{}') || {} }
+  catch { settings.paycheck_plan = {} }
+  return {
+    transactions, transfers, wallets, settings, rows: planRows(transactions, wallets, transfers),
+    kinds: JSON.parse(settings.category_kinds || '{}') || {}, rates: JSON.parse(settings.fx_rates || '{}') || {}
+  }
+}
+
+export function useLedger(userId) {
+  const refresh = useRefresh()
+  const [trigger, reload] = useReducer(n => n + 1, 0)
+  const [state, setState] = useState({ ...empty, loading: true })
+  useEffect(() => {
+    let current = true
+    setState(prev => ({ ...prev, refreshing: true }))
+    loadLedger(userId).then(ledger => {
+      if (!current) return
+      setState(ledger)
+      markSynced()
+    }).catch(() => {
+      if (current) setState(prev => ({...prev, loading: false, refreshing: false, error: true}))
+    })
+    return () => { current = false }
+  }, [userId, refresh, trigger])
+  return { ...state, reload }
+}

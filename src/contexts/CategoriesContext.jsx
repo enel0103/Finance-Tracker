@@ -9,9 +9,9 @@ import {
   CATEGORY_KINDS,
   CATEGORY_KINDS_SETTING,
   RECONCILIATION_CATEGORY,
-  fetchCategoryKinds,
   kindOf as ledgerKindOf
 } from '../lib/ledger'
+import { useRefresh } from '../lib/useRefresh'
 import { useAuth } from './AuthContext.jsx'
 
 const CategoriesContext = createContext(null)
@@ -29,6 +29,9 @@ export function CategoriesProvider({ children }) {
   const [deleted, setDeleted] = useState([])     // string[] — hidden default names
   const [kinds, setKinds] = useState({})         // { [category name]: 'spending'|'savings'|'excluded' }
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const resume = useRefresh()
+  const latestRead = useRef(0)
   const kindsRef = useRef({})
 
   const applyKinds = useCallback((next) => {
@@ -38,43 +41,54 @@ export function CategoriesProvider({ children }) {
   }, [])
 
   const load = useCallback(async () => {
-    if (!user) return
-    const [settingsRes, kindsObj] = await Promise.all([
-      supabase
-        .from('settings')
-        .select('key, value')
-        .in('key', [CUSTOM_KEY, DELETED_KEY])
-        .eq('user_id', user.id),
-      fetchCategoryKinds(user.id).catch(() => ({}))
-    ])
-
-    for (const row of settingsRes.data || []) {
-      try {
-        const parsed = JSON.parse(row.value)
-        if (row.key === CUSTOM_KEY && Array.isArray(parsed)) setCustom(parsed)
-        if (row.key === DELETED_KEY && Array.isArray(parsed)) setDeleted(parsed)
-      } catch { /* ignore */ }
+    const current = ++latestRead.current
+    setLoading(true)
+    try {
+      const result = await supabase.from('settings').select('key, value')
+        .in('key', [CUSTOM_KEY, DELETED_KEY, CATEGORY_KINDS_SETTING]).eq('user_id', user.id)
+      if (current !== latestRead.current) return
+      if (result.error) throw result.error
+      const prefs = Object.fromEntries(result.data.map(r => [r.key, JSON.parse(r.value)]))
+      const categories = prefs[CUSTOM_KEY] ?? []
+      const hidden = prefs[DELETED_KEY] ?? []
+      const mapping = prefs[CATEGORY_KINDS_SETTING] ?? {}
+      if (!Array.isArray(categories) || !Array.isArray(hidden) ||
+          typeof mapping !== 'object' || Array.isArray(mapping)) throw new Error('Invalid category settings')
+      setCustom(categories)
+      setDeleted(hidden)
+      applyKinds(mapping)
+      setError('')
+    } catch {
+      // Preserve the last complete mapping and block category-dependent writes.
+      if (current === latestRead.current) setError('Could not sync categories.')
+    } finally {
+      if (current === latestRead.current) setLoading(false)
     }
-    applyKinds(kindsObj)
-    setLoading(false)
-  }, [user, applyKinds])
+  }, [user.id, applyKinds])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    load()
+    return () => { ++latestRead.current }
+  }, [load, resume])
 
   const persistCustom = async (next) => {
-    setCustom(next)
-    await supabase.from('settings').upsert(
+    const { error } = await supabase.from('settings').upsert(
       { key: CUSTOM_KEY, value: JSON.stringify(next), user_id: user.id },
       { onConflict: 'user_id,key' }
     )
+    if (error) return { ok: false, error: error.message }
+    setCustom(next)
+    return { ok: true }
   }
 
   const persistDeleted = async (next) => {
-    setDeleted(next)
-    await supabase.from('settings').upsert(
+    const { error } = await supabase.from('settings').upsert(
       { key: DELETED_KEY, value: JSON.stringify(next), user_id: user.id },
       { onConflict: 'user_id,key' }
     )
+    if (error) return { ok: false, error: error.message }
+    setDeleted(next)
+    return { ok: true }
   }
 
   const setCategoryKind = useCallback(async (name, kind) => {
@@ -99,12 +113,15 @@ export function CategoriesProvider({ children }) {
     const trimmed = name.trim()
     if (!trimmed) return { ok: false, error: 'Name is required.' }
     if (type !== 'income' && type !== 'expense') return { ok: false, error: 'Invalid type.' }
-    if (isReconciliation(trimmed)) return { ok: false, error: 'That name is reserved.' }
+    if (['reconciliation', 'loan', 'buffer carryover', 'cash on hand'].includes(trimmed.toLowerCase())) {
+      return { ok: false, error: 'That name is reserved.' }
+    }
     const all = [...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES, ...custom.map((c) => c.name)]
     if (all.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
       return { ok: false, error: 'A category with that name already exists.' }
     }
-    await persistCustom([...custom, { name: trimmed, type }])
+    const saved = await persistCustom([...custom, { name: trimmed, type }])
+    if (!saved.ok) return saved
     // Optional kind so a new expense category can be saved as spending/savings/excluded.
     // Callers that omit it keep the old behaviour (kindOf defaults to spending).
     if (type === 'expense' && kind !== undefined) {
@@ -115,18 +132,18 @@ export function CategoriesProvider({ children }) {
   }
 
   const removeCategory = async (name) => {
-    await persistCustom(custom.filter((c) => c.name !== name))
+    return persistCustom(custom.filter((c) => c.name !== name))
   }
 
   // Hide a default (non-protected) category
   const deleteDefault = async (name) => {
     if (PROTECTED_CATEGORIES.has(name)) return
-    await persistDeleted([...deleted.filter((d) => d !== name), name])
+    return persistDeleted([...deleted.filter((d) => d !== name), name])
   }
 
   // Bring a hidden default back
   const restoreDefault = async (name) => {
-    await persistDeleted(deleted.filter((d) => d !== name))
+    return persistDeleted(deleted.filter((d) => d !== name))
   }
 
   const value = useMemo(() => {
@@ -137,6 +154,7 @@ export function CategoriesProvider({ children }) {
 
     return {
       loading,
+      error,
       custom,
       deleted,
       kinds,
@@ -150,7 +168,7 @@ export function CategoriesProvider({ children }) {
       setCategoryKind,
       refresh: load
     }
-  }, [custom, deleted, loading, load, kinds, setCategoryKind])
+  }, [custom, deleted, loading, error, load, kinds, setCategoryKind])
 
   return <CategoriesContext.Provider value={value}>{children}</CategoriesContext.Provider>
 }
