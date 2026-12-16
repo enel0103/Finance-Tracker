@@ -36,6 +36,8 @@ import { useAuth } from '../contexts/AuthContext.jsx'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
 
+const EF_WITHDRAWAL_CATEGORY = 'EF withdrawal'
+
 // Single source of truth for the carryover/buffer math.
 //
 // "Wallet" model: the amount you can carry into a new month is simply how much
@@ -140,11 +142,15 @@ export default function Dashboard() {
   const loadEfDeposits = async () => {
     const { data, error } = await supabase
       .from('transactions')
-      .select('expense')
-      .eq('category', 'Emergency Fund')
+      .select('category, income, expense')
+      .in('category', ['Emergency Fund', EF_WITHDRAWAL_CATEGORY])
     if (!error) {
-      const sum = (data || []).reduce((s, t) => s + (Number(t.expense) || 0), 0)
-      setEfDeposits(sum)
+      const net = (data || []).reduce((s, t) => {
+        if (t.category === 'Emergency Fund') return s + (Number(t.expense) || 0)
+        if (t.category === EF_WITHDRAWAL_CATEGORY) return s - (Number(t.income) || 0)
+        return s
+      }, 0)
+      setEfDeposits(net)
     }
   }
 
@@ -253,7 +259,7 @@ export default function Dashboard() {
 
   const efCurrent = efBase + efDeposits
   const efPercent = efTarget > 0 ? Math.min(100, (efCurrent / efTarget) * 100) : 0
-  const efThisMonth = totals.byCategory['Emergency Fund']?.expense || 0
+  const efThisMonth = (totals.byCategory['Emergency Fund']?.expense || 0) - (totals.byCategory[EF_WITHDRAWAL_CATEGORY]?.income || 0)
 
   const saveCarryover = async (e) => {
     e.preventDefault()
@@ -505,7 +511,7 @@ export default function Dashboard() {
             <div>
               <h2 className="font-semibold">Emergency Fund</h2>
               <p className="text-xs text-slate-500">
-                Add money via the <span className="font-medium">Emergency Fund</span> category in Transactions
+                Add money with the <span className="font-medium">Emergency Fund</span> category; take money out with <span className="font-medium">EF withdrawal</span>.
               </p>
             </div>
           </div>
@@ -574,11 +580,11 @@ export default function Dashboard() {
               Starting: <span className="font-medium text-slate-700 dark:text-slate-300">{formatPeso(efBase)}</span>
             </span>
             <span>
-              Deposits: <span className="font-medium text-emerald-500">+{formatPeso(efDeposits)}</span>
+              Net deposits: <span className={`font-medium ${efDeposits < 0 ? 'text-expense' : 'text-emerald-500'}`}>{efDeposits < 0 ? '−' : '+'}{formatPeso(Math.abs(efDeposits))}</span>
             </span>
-            {efThisMonth > 0 && (
+            {efThisMonth !== 0 && (
               <span>
-                This month: <span className="font-medium text-emerald-500">+{formatPeso(efThisMonth)}</span>
+                This month: <span className={`font-medium ${efThisMonth < 0 ? 'text-expense' : 'text-emerald-500'}`}>{efThisMonth > 0 ? '+' : '−'}{formatPeso(Math.abs(efThisMonth))}</span>
               </span>
             )}
           </span>
