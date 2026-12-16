@@ -3,7 +3,12 @@ import { round2 } from '../../supabase/functions/_shared/ledger.ts'
 
 // Reporting only. Never post an allocation or feed these rows to wallet math.
 // A bonus paid alongside salary shares that payday's single VOO contribution.
-export function budgetEntries(entries, transfers, wallets, today) {
+export function vooMode(settings, date) {
+  const key = Object.keys(settings).filter(k => k.startsWith('voo:mode:') && k <= 'voo:mode:' + date).sort().at(-1)
+  return settings[key] === 'manual' ? 'manual' : 'auto'
+}
+
+export function budgetEntries(entries, transfers, wallets, today, settings = {}, paydays = []) {
   const roles = paycheckWallets(wallets)
   if (!roles) return entries
   const { usd, php } = roles
@@ -53,16 +58,25 @@ export function budgetEntries(entries, transfers, wallets, today) {
   let reserve = Math.max(0, Number(usd.opening_balance) || 0)
   for (const date of dates) {
     const d = days.get(date)
-    const amount = round2(Math.min(60, d.gross - d.converted - d.fees))
-    if (amount > 0 && d.peso > 0) {
+    if (d.gross > 0 && d.peso > 0) {
+      const limit = round2(Math.max(0, d.gross - d.converted - d.fees))
+      const override = settings['voo:amount:' + date]
+      const custom = override != null && override !== '' && Number.isFinite(Number(override))
+      const automatic = !custom && vooMode(settings, date) === 'auto'
+      const requested = custom ? Number(override) : automatic ? 60 : 0
+      const amount = round2(Math.min(limit, Math.max(0, requested)))
       const rate = d.peso / d.gross
-      reserve = round2(reserve + amount)
-      allocations.push({
-        date, category: 'Investments', plan_action: 'save', voo: true,
-        currency: 'USD', original_amount: amount, fx_rate: rate,
-        expense: round2(amount * rate), income: 0,
-        notes: 'VOO allocation · held in Wise USD'
-      })
+      paydays.push({ id: 'voo-' + date, date, account_id: usd.id, voo: true, automatic, custom,
+        limit, requested, original_amount: amount, fx_rate: rate, expense: round2(amount * rate) })
+      if (amount > 0) {
+        reserve = round2(reserve + amount)
+        allocations.push({
+          date, category: 'Investments', plan_action: 'save', voo: true,
+          currency: 'USD', original_amount: amount, fx_rate: rate,
+          expense: round2(amount * rate), income: 0,
+          notes: '$' + amount.toFixed(2) + ' left in Wise USD for VOO'
+        })
+      }
     }
     for (const t of d.purchases) {
       const applied = Math.min(reserve, Number(t.original_amount))

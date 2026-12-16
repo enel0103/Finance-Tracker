@@ -1,3 +1,5 @@
+import { VooAllocation, VooMode } from '../components/VooAllocation'
+import { useLedger } from '../lib/useLedger'
 import { paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
@@ -5,8 +7,6 @@ import { Plus, Trash2, Receipt, Pencil, Check, X, Tags, Settings2, RotateCcw, Fi
 import { supabase } from '../lib/supabase'
 import { formatPeso, monthRange, todayISO } from '../lib/utils'
 import {
-  fetchRates,
-  fetchWallets,
   formatMoney,
   lastWalletId,
   rememberWallet,
@@ -44,12 +44,12 @@ export default function Transactions() {
   const [showManage, setShowManage] = useState(false)
   const [year, setYear] = useState(quickAdd?.year ?? draft?.year ?? now.getFullYear())
   const [month, setMonth] = useState(quickAdd?.month ?? draft?.month ?? now.getMonth())
-  const [txs, setTxs] = useState([])
-  const [loading, setLoading] = useState(true)
+  const { entries, wallets, rates, paydays, today, settings, loading, refreshing, error, reload: load } = useLedger(user.id)
+  const { start, end } = monthRange(year, month)
+  const txs = [...entries, ...paydays].filter(t => t.date >= start && t.date < end)
+    .sort((a,b) => b.date.localeCompare(a.date))
+  const walletsReady = !loading && !refreshing && !error
   const [showForm, setShowForm] = useState(!!quickAdd || !!draft)
-  const [wallets, setWallets] = useState([])
-  const [rates, setRates] = useState({})
-  const [walletsReady, setWalletsReady] = useState(false)
   const [walletFilter, setWalletFilter] = useState('all')
 
   const [form, setForm] = useState(() => ({
@@ -83,30 +83,6 @@ export default function Transactions() {
       // Storage unavailable (private mode): the draft just won't persist.
     }
   }, [form, showForm, year, month, formWalletId])
-
-  useEffect(() => {
-    let cancelled = false
-    ;(async () => {
-      try {
-        const [list, rateMap] = await Promise.all([
-          fetchWallets(user.id, { includeInactive: true }),
-          fetchRates(user.id)
-        ])
-        if (!cancelled) {
-          setWallets(list || [])
-          setRates(rateMap || {})
-        }
-      } catch {
-        if (!cancelled) {
-          setWallets([])
-          setRates({})
-        }
-      } finally {
-        if (!cancelled) setWalletsReady(true)
-      }
-    })()
-    return () => { cancelled = true }
-  }, [user.id])
 
   // Prefill the rate once we know the wallet's currency. Does not run on each
   // keystroke, so clearing the field stays cleared until the wallet changes.
@@ -165,25 +141,9 @@ export default function Transactions() {
     return `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}-01`
   }
 
-  const load = async () => {
-    setLoading(true)
-    const { start, end } = monthRange(year, month)
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .gte('date', start)
-      .lt('date', end)
-      .order('date', { ascending: false })
-      .order('created_at', { ascending: false })
-    if (!error) setTxs(data || [])
-    setLoading(false)
-  }
-
   useEffect(() => {
-    load()
-    // Selected IDs belong to the previous month's list — clear on month change.
     setSelectedIds(new Set())
-  }, [year, month])
+  }, [year, month, walletFilter])
 
   useEffect(() => {
     if (!showForm) return
@@ -287,11 +247,12 @@ export default function Transactions() {
     if (walletFilter === 'none') return !t.account_id
     return t.account_id === walletFilter
   })
-  const allVisibleSelected = visibleTxs.length > 0 && visibleTxs.every((t) => selectedIds.has(t.id))
+  const editable = visibleTxs.filter(t => !t.voo)
+  const allVisibleSelected = editable.length > 0 && editable.every((t) => selectedIds.has(t.id))
 
   const toggleSelectAll = () => {
     setSelectedIds((prev) => {
-      const ids = visibleTxs.map((t) => t.id)
+      const ids = editable.map((t) => t.id)
       const allOn = ids.length > 0 && ids.every((id) => prev.has(id))
       const next = new Set(prev)
       if (allOn) ids.forEach((id) => next.delete(id))
@@ -507,6 +468,10 @@ export default function Transactions() {
         </div>
       </div>
 
+      {roles && today && !showForm && !selectMode && (walletFilter === 'all' || walletFilter === roles.usd.id) && (
+        <VooMode userId={user.id} reload={load} settings={settings} today={today} disabled={!walletsReady} />
+      )}
+
       {!showForm && !selectMode && (
         <button
           onClick={openAddForm}
@@ -664,6 +629,8 @@ export default function Transactions() {
       <div className="card overflow-hidden p-0">
         {loading ? (
           <div className="p-6 text-sm text-slate-500">Loading…</div>
+        ) : error ? (
+          <p role="alert" className="p-4">Could not load transactions. <button className="underline" onClick={load}>Retry</button></p>
         ) : txs.length === 0 ? (
           <div className="p-12 text-center">
             <Receipt className="w-10 h-10 mx-auto text-slate-400 mb-3" />
@@ -695,6 +662,7 @@ export default function Transactions() {
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {visibleTxs.map((t) => {
+                    if (t.voo) return <VooAllocation key={t.id} entry={t} selectMode={selectMode} userId={user.id} reload={load} disabled={!walletsReady} desktop />
                     if (editingId === t.id) {
                       return (
                         <tr key={t.id} className="bg-emerald-50/40 dark:bg-emerald-500/5">
@@ -876,6 +844,7 @@ export default function Transactions() {
             {/* Phone + tablet list */}
             <ul className="lg:hidden divide-y divide-slate-200 dark:divide-slate-800">
               {visibleTxs.map((t) => {
+                if (t.voo) return <VooAllocation key={t.id} entry={t} selectMode={selectMode} userId={user.id} reload={load} disabled={!walletsReady} />
                 if (editingId === t.id) {
                   return (
                     <li key={t.id} className="p-4 space-y-3 bg-emerald-50/40 dark:bg-emerald-500/5">

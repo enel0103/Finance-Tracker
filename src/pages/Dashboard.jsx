@@ -49,7 +49,7 @@ export default function Dashboard() {
   const now = new Date()
   const [year, setYear] = useState(now.getFullYear())
   const [month, setMonth] = useState(now.getMonth())
-  const { transactions, transfers, rows, wallets, rates, kinds, settings, loading, refreshing, error, reload } = useLedger(user.id)
+  const { transactions, transfers, rows, wallets, rates, kinds, settings, paydays, loading, refreshing, error, reload } = useLedger(user.id)
   const { start, end } = monthRange(year, month)
   const inMonth = row => row.date >= start && row.date < end
   const txs = rows.filter(inMonth)
@@ -210,7 +210,7 @@ export default function Dashboard() {
         />
       </div>
 
-      {plan && <PaycheckPanel plan={plan} />}
+      {plan && <PaycheckPanel plan={plan} payday={paydays.at(-1)} />}
       <section aria-label="Monthly overview" className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         <SummaryCard
           label="Funds in"
@@ -273,7 +273,7 @@ export default function Dashboard() {
         <div className="space-y-2">
           <CategoryList title="Investments & Savings by Category" rows={savingsRows} loading={loading} type="savings" />
           {plan && <p className="text-sm text-slate-500">
-            Each Wise payday sets aside up to $60 for VOO at the salary rate. The dollars stay in Wise.
+            VOO allocations use the salary rate. Change the amount for each payday in Transactions. The dollars stay in Wise.
             Log a purchase from Wise USD under Investments with “VOO” in the notes to use the reserve once.
           </p>}
         </div>

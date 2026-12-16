@@ -3,7 +3,7 @@ import { formatMoney } from '../lib/ledger'
 
 const usd = amount => formatMoney(amount, 'USD')
 
-export default function PaycheckPanel({ plan }) {
+export default function PaycheckPanel({ plan, payday }) {
   return (
     <section aria-label="Current balances" className="card space-y-4 text-sm">
       <h2 className="font-semibold">Today · {plan.as_of}</h2>
@@ -26,7 +26,9 @@ export default function PaycheckPanel({ plan }) {
         <div className="space-y-1">
           <h3 className="font-medium">Wise balances</h3>
           <p className="text-xl font-semibold">{usd(plan.wise_usd)}{plan.wise_php != null && ' · ' + formatMoney(plan.wise_php)}</p>
-          <p>Keep {usd(plan.voo_per_paycheck_usd)} per paycheck for VOO.</p>
+          <Link className="block underline" to="/transactions">
+            {payday ? 'Latest VOO allocation · ' + usd(payday.original_amount) : 'Set VOO allocation'}
+          </Link>
           <p>{plan.voo_shortfall_usd > 0
             ? usd(plan.voo_shortfall_usd) + ' to reach ' + usd(plan.voo_target_usd) + ' for GoTrade'
             : 'Check that at least $200 remains after conversion before funding GoTrade.'}</p>
