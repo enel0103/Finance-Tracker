@@ -1,12 +1,12 @@
 import { Outlet, NavLink, useLocation } from 'react-router-dom'
-import { LayoutDashboard, Receipt, Wallet, History, Wallet2, LogOut, Settings as SettingsIcon, Bell, HandCoins } from 'lucide-react'
+import { LayoutDashboard, Receipt, Wallet, WalletCards, History, Wallet2, LogOut, Settings as SettingsIcon, Bell, HandCoins } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext.jsx'
 
 const NAV = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/transactions', label: 'Transactions', icon: Receipt },
   { to: '/budget', label: 'Budget', icon: Wallet },
-  { to: '/wallets', label: 'Wallets', icon: Wallet },
+  { to: '/wallets', label: 'Wallets', icon: WalletCards },
   { to: '/bills', label: 'Bills', icon: Bell },
   { to: '/loans', label: 'Loans', icon: HandCoins },
   { to: '/history', label: 'History', icon: History }

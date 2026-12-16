@@ -53,6 +53,7 @@ export default function Transactions() {
 
   const [form, setForm] = useState(() => ({
     account_id: '',
+    from_account_id: '',
     fx_rate: '',
     date: todayISO(),
     category: quickAdd?.category || 'Salary',
@@ -65,6 +66,7 @@ export default function Transactions() {
     ? form.account_id
     : (defaultWalletId(activeWallets) || '')
   const formCurrency = walletCurrency(wallets, formWalletId)
+  const formIsIncome = isIncomeCat(form.category)
 
   useEffect(() => {
     try {
@@ -111,6 +113,17 @@ export default function Transactions() {
     if (latest == null) return
     setForm((prev) => (prev.fx_rate ? prev : { ...prev, fx_rate: latest }))
   }, [formWalletId, formCurrency, rates])
+
+  // The destination can change without the picker (a restored draft, or the
+  // default wallet appearing once the list loads). Drop a source that no longer matches.
+  useEffect(() => {
+    if (!walletsReady || wallets.length === 0) return
+    setForm((prev) => {
+      if (!prev.from_account_id) return prev
+      if (sourceKept(wallets, formWalletId, prev.from_account_id)) return prev
+      return { ...prev, from_account_id: '' }
+    })
+  }, [walletsReady, wallets, formWalletId])
   const [saving, setSaving] = useState(false)
   const amountRef = useRef(null)
 
@@ -132,6 +145,7 @@ export default function Transactions() {
     amount: '',
     notes: '',
     account_id: '',
+    from_account_id: '',
     fx_rate: '',
     wasIncome: false
   })
@@ -189,7 +203,10 @@ export default function Transactions() {
       let fx_rate = prev.fx_rate || ''
       if (nextCur === 'PHP') fx_rate = ''
       else if (nextCur !== prevCur || !fx_rate) fx_rate = rates[nextCur]?.rate ?? ''
-      return { ...prev, account_id: id, fx_rate }
+      const from_account_id = sourceChoices(wallets, id).some((w) => w.id === prev.from_account_id)
+        ? prev.from_account_id
+        : ''
+      return { ...prev, account_id: id, fx_rate, from_account_id }
     })
   }
 
@@ -210,6 +227,7 @@ export default function Transactions() {
       notes: form.notes || null,
       user_id: user.id,
       account_id: money.account_id,
+      from_account_id: fromAccountIdForSave(isIncome, wallets, money.account_id, form.from_account_id),
       currency: money.currency,
       original_amount: money.original_amount,
       fx_rate: money.fx_rate
@@ -230,6 +248,7 @@ export default function Transactions() {
       amount: '',
       notes: '',
       account_id: formWalletId,
+      from_account_id: '',
       fx_rate: formCurrency === 'PHP' ? '' : form.fx_rate
     })
     setShowForm(false)
@@ -316,9 +335,21 @@ export default function Transactions() {
       let fx_rate = prev.fx_rate || ''
       if (nextCur === 'PHP') fx_rate = ''
       else if (nextCur !== prevCur || !fx_rate) fx_rate = rates[nextCur]?.rate ?? ''
-      return { ...prev, account_id: id, fx_rate }
+      const from_account_id = sourceChoices(wallets, id).some((w) => w.id === prev.from_account_id)
+        ? prev.from_account_id
+        : ''
+      return { ...prev, account_id: id, fx_rate, from_account_id }
     })
   }
+
+  useEffect(() => {
+    if (!walletsReady || wallets.length === 0) return
+    setEditDraft((prev) => {
+      if (!prev.from_account_id) return prev
+      if (sourceKept(wallets, prev.account_id, prev.from_account_id)) return prev
+      return { ...prev, from_account_id: '' }
+    })
+  }, [walletsReady, wallets, editDraft.account_id, editDraft.from_account_id])
 
   const startEdit = (t) => {
     const isIncome = Number(t.income) > 0
@@ -332,6 +363,7 @@ export default function Transactions() {
         : String(isIncome ? t.income : t.expense),
       notes: t.notes || '',
       account_id: t.account_id || '',
+      from_account_id: t.from_account_id || '',
       fx_rate: currency !== 'PHP' && t.fx_rate != null ? String(t.fx_rate) : '',
       wasIncome: isIncome
     })
@@ -361,6 +393,7 @@ export default function Transactions() {
       expense: isIncome ? 0 : money.php,
       notes: editDraft.notes || null,
       account_id: money.account_id,
+      from_account_id: fromAccountIdForSave(isIncome, wallets, money.account_id, editDraft.from_account_id),
       currency: money.currency,
       original_amount: money.original_amount,
       fx_rate: money.fx_rate
@@ -525,11 +558,25 @@ export default function Transactions() {
                 onChange={onFormWallet}
               />
             </div>
+            {formIsIncome && formWalletId && (
+              <div className="sm:col-span-2">
+                <TakenFromField
+                  wallets={wallets}
+                  destId={formWalletId}
+                  value={form.from_account_id}
+                  onChange={(from_account_id) => setForm((prev) => ({ ...prev, from_account_id }))}
+                />
+              </div>
+            )}
             <div>
               <label className="label">Category</label>
               <CategorySelect
                 value={form.category}
-                onChange={(v) => setForm({ ...form, category: v })}
+                onChange={(v) => setForm((prev) => ({
+                  ...prev,
+                  category: v,
+                  from_account_id: isIncomeCat(v) ? prev.from_account_id : ''
+                }))}
                 incomeList={allIncome}
                 expenseList={allExpense}
               />
@@ -663,7 +710,11 @@ export default function Transactions() {
                             ) : (
                               <CategorySelect
                                 value={editDraft.category}
-                                onChange={(v) => setEditDraft({ ...editDraft, category: v })}
+                                onChange={(v) => setEditDraft((prev) => ({
+                                  ...prev,
+                                  category: v,
+                                  from_account_id: isIncomeCat(v) ? prev.from_account_id : ''
+                                }))}
                                 compact
                                 incomeList={allIncome}
                                 expenseList={allExpense}
@@ -676,6 +727,15 @@ export default function Transactions() {
                               allowNone
                               compact
                             />
+                            {editIsIncome && editDraft.account_id && (
+                              <TakenFromField
+                                wallets={wallets}
+                                destId={editDraft.account_id}
+                                value={editDraft.from_account_id}
+                                onChange={(from_account_id) => setEditDraft((prev) => ({ ...prev, from_account_id }))}
+                                compact
+                              />
+                            )}
                           </td>
                           <td className="px-4 py-2" colSpan={2}>
                             <div className="flex flex-col items-end gap-1">
@@ -760,6 +820,9 @@ export default function Transactions() {
                               {t.category}
                             </span>
                             {walletName(t.account_id) && <WalletChip name={walletName(t.account_id)} />}
+                            {Number(t.income) > 0 && walletName(t.from_account_id) && (
+                              <span className="text-[11px] text-slate-500">from {walletName(t.from_account_id)}</span>
+                            )}
                           </div>
                         </td>
                         <td className="px-4 py-3 text-right text-income font-medium">
@@ -845,6 +908,14 @@ export default function Transactions() {
                           allowNone
                         />
                       </div>
+                      {editIsIncome && editDraft.account_id && (
+                        <TakenFromField
+                          wallets={wallets}
+                          destId={editDraft.account_id}
+                          value={editDraft.from_account_id}
+                          onChange={(from_account_id) => setEditDraft((prev) => ({ ...prev, from_account_id }))}
+                        />
+                      )}
                       {editCurrency !== 'PHP' && (
                         <RateField
                           currency={editCurrency}
@@ -860,7 +931,11 @@ export default function Transactions() {
                         ) : (
                           <CategorySelect
                             value={editDraft.category}
-                            onChange={(v) => setEditDraft({ ...editDraft, category: v })}
+                            onChange={(v) => setEditDraft((prev) => ({
+                              ...prev,
+                              category: v,
+                              from_account_id: isIncomeCat(v) ? prev.from_account_id : ''
+                            }))}
                             incomeList={allIncome}
                             expenseList={allExpense}
                           />
@@ -910,6 +985,9 @@ export default function Transactions() {
                             {t.category}
                           </span>
                           {walletName(t.account_id) && <WalletChip name={walletName(t.account_id)} />}
+                          {Number(t.income) > 0 && walletName(t.from_account_id) && (
+                            <span className="text-[11px] text-slate-500">from {walletName(t.from_account_id)}</span>
+                          )}
                         </div>
                         <div className="text-right shrink-0">
                           <div className={`font-semibold text-sm ${isIncome ? 'text-income' : 'text-expense'}`}>
@@ -1145,6 +1223,28 @@ function walletCurrency(wallets, id) {
   return wallets.find((w) => w.id === id)?.currency || 'PHP'
 }
 
+// Active wallets in the destination's currency, excluding the destination itself.
+function sourceChoices(wallets, destId) {
+  if (!destId) return []
+  const currency = walletCurrency(wallets, destId)
+  return wallets.filter((w) => w.is_active && w.id !== destId && walletCurrency(wallets, w.id) === currency)
+}
+
+// Same currency and not the destination. Inactive still counts so an edit keeps
+// a source wallet that was turned off after the entry was saved.
+function sourceKept(wallets, destId, sourceId) {
+  if (!destId || !sourceId || sourceId === destId) return false
+  const dest = wallets.find((w) => w.id === destId)
+  const source = wallets.find((w) => w.id === sourceId)
+  if (!dest || !source) return false
+  return (source.currency || 'PHP') === (dest.currency || 'PHP')
+}
+
+function fromAccountIdForSave(isIncome, wallets, destId, sourceId) {
+  if (!isIncome || !sourceKept(wallets, destId, sourceId)) return null
+  return sourceId
+}
+
 // last wallet if it is still active, else the first active PHP wallet named
 // Maya or Cash (list order), else the first active PHP wallet, else the first active wallet.
 function defaultWalletId(active) {
@@ -1171,6 +1271,36 @@ function moneyFields(wallets, accountId, amount, rateInput) {
     php: toPhp(amount, currency, rate),
     rate
   }
+}
+
+function walletSelectLabel(w) {
+  return `${w.name}${w.currency && w.currency !== 'PHP' ? ` (${w.currency})` : ''}${w.is_active ? '' : ' (inactive)'}`
+}
+
+function TakenFromField({ wallets, destId, value, onChange, compact = false }) {
+  const options = sourceChoices(wallets, destId)
+  const extra = value && !options.some((w) => w.id === value) && sourceKept(wallets, destId, value)
+    ? wallets.find((w) => w.id === value)
+    : null
+  return (
+    <div>
+      <label className="label">Taken from</label>
+      <select
+        className={`input ${compact ? '!py-1 !text-sm' : ''}`}
+        value={value || ''}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="">Nowhere (new money)</option>
+        {options.map((w) => (
+          <option key={w.id} value={w.id}>{walletSelectLabel(w)}</option>
+        ))}
+        {extra && <option value={extra.id}>{walletSelectLabel(extra)}</option>}
+      </select>
+      <p className="text-xs text-slate-500 mt-1">
+        Pick this when you moved your own money here, e.g. from MariBank. That wallet goes down by the same amount.
+      </p>
+    </div>
+  )
 }
 
 function WalletPicker({ wallets, value, onChange, allowNone = false, compact = false }) {
