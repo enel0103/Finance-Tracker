@@ -286,4 +286,25 @@ ok(r.s === 400 && /destination wallet is required/i.test(r.j.error), 'source nee
 ok(!tables.transactions.some((x) => x.date === '2026-09-09'), 'missing dest not stored')
 r = await call('PATCH', '/accounts/' + cashId, { is_active: true })
 ok(r.s === 200 && r.j.after.is_active === true, 'reactivate cash')
+
+// Savings-wallet Reconciliation corrects interest/drift and must not move the
+// summary buffer (available / left). The same entry on a spending wallet must.
+r = await call('POST', '/accounts', { name: 'Maya Savings', kind: 'savings', opening_balance: 251, opening_date: '2026-12-01' })
+ok(r.s === 201 && r.j.account.kind === 'savings' && r.j.account.balance === 251, 'maya savings ' + JSON.stringify(r.j.account && { kind: r.j.account.kind, balance: r.j.account.balance }))
+const mayaSavingsId = r.j.account.id
+r = await call('POST', '/accounts', { name: 'Spend Cash', kind: 'spending', opening_balance: 0, opening_date: '2026-12-01' })
+ok(r.s === 201 && r.j.account.kind === 'spending', 'spend cash ' + JSON.stringify(r.j.account && { kind: r.j.account.kind }))
+const spendCashId = r.j.account.id
+r = await call('POST', '/transactions', { category: 'Salary', amount: 200, date: '2026-12-02', account: 'Cash' })
+ok(r.s === 201, 'dec salary')
+r = await call('GET', '/summary?month=2026-12')
+ok(r.s === 200 && r.j.available === 200 && r.j.left === 200 && r.j.expenses === 0, 'dec baseline ' + JSON.stringify({ available: r.j.available, left: r.j.left, expenses: r.j.expenses }))
+r = await call('POST', '/accounts/' + mayaSavingsId + '/reconcile', { actual: 0, date: '2026-12-10' })
+ok(r.s === 200 && r.j.changed === true && r.j.transaction.category === 'Reconciliation' && r.j.transaction.type === 'expense' && r.j.transaction.amount === 251, 'savings reconcile ' + JSON.stringify(r.j.transaction && { category: r.j.transaction.category, type: r.j.transaction.type, amount: r.j.transaction.amount }))
+r = await call('GET', '/summary?month=2026-12')
+ok(r.s === 200 && r.j.available === 200 && r.j.left === 200 && r.j.expenses === 0, 'savings reconcile ignored ' + JSON.stringify({ available: r.j.available, left: r.j.left, expenses: r.j.expenses }))
+r = await call('POST', '/accounts/' + spendCashId + '/reconcile', { actual: 40, date: '2026-12-11' })
+ok(r.s === 200 && r.j.changed === true && r.j.transaction.category === 'Reconciliation' && r.j.transaction.type === 'income' && r.j.transaction.amount === 40, 'spending reconcile ' + JSON.stringify(r.j.transaction && { category: r.j.transaction.category, type: r.j.transaction.type, amount: r.j.transaction.amount }))
+r = await call('GET', '/summary?month=2026-12')
+ok(r.s === 200 && r.j.available === 240 && r.j.left === 240 && r.j.expenses === 0, 'spending reconcile counts ' + JSON.stringify({ available: r.j.available, left: r.j.left, expenses: r.j.expenses }))
 console.log(`pass ${pass} fail ${fail}`)

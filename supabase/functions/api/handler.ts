@@ -589,6 +589,24 @@ const publicTx = (t: any, names: Record<string, string> = {}) => {
   }
 }
 
+// Same rule as isSavingsAdjustment in src/lib/ledger.js. This file is not
+// imported from there (it runs on Deno). An empty set skips nothing.
+function isSavingsAdjustment(tx: any, savingsIds: Set<string>): boolean {
+  if (!savingsIds || typeof savingsIds.has !== 'function' || savingsIds.size === 0) return false
+  if (String(tx?.category ?? '').trim().toLowerCase() !== RECONCILIATION_CATEGORY.toLowerCase()) return false
+  const id = tx?.account_id
+  if (id == null || id === '') return false
+  return savingsIds.has(id)
+}
+
+function savingsWalletIds(wallets: any[]): Set<string> {
+  const ids = new Set<string>()
+  for (const w of wallets || []) {
+    if (w && w.kind === 'savings' && w.id) ids.add(w.id)
+  }
+  return ids
+}
+
 // Same math as the Dashboard's summary cards.
 function totalsOf(txs: any[]) {
   let income = 0
@@ -943,8 +961,16 @@ async function periodExtras(db: any, userId: string, txs: any[]) {
 async function getSummary(db: any, userId: string, q: URLSearchParams) {
   const { month, start, end } = monthBounds(q.get('month'))
   const txs = await monthTransactions(db, userId, start, end)
-  const t = totalsOf(txs)
   const extra = await periodExtras(db, userId, txs)
+  // Wallets are already loaded for the summary. Savings reconciliations correct
+  // interest or drift; they are not income or spending, so they stay out of
+  // available / left. Spending-wallet and no-wallet reconciliations still count.
+  const savingsIds = savingsWalletIds(extra.wallets)
+  const counted = txs.filter((t) => !isSavingsAdjustment(t, savingsIds))
+  const t = totalsOf(counted)
+  const breakdown = counted.length === txs.length
+    ? extra.breakdown
+    : summarize(counted, await fetchCategoryKinds(db, userId))
   const regular = t.income - t.carried
   return {
     month,
@@ -955,7 +981,7 @@ async function getSummary(db: any, userId: string, q: URLSearchParams) {
     left: round2(t.income - t.expense),
     income_by_category: categoryRows(t.byCat, 'income', false, extra.names),
     expenses_by_category: categoryRows(t.byCat, 'expense', false, extra.names),
-    breakdown: extra.breakdown,
+    breakdown,
     wallets: extra.wallets,
     by_currency: extra.by_currency
   }

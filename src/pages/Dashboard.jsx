@@ -20,6 +20,7 @@ import {
   fetchRates,
   fetchWallets,
   formatMoney,
+  isSavingsAdjustment,
   summarize,
   walletPhp,
   walletTotals
@@ -47,11 +48,14 @@ const EF_WITHDRAWAL_CATEGORY = 'EF withdrawal'
 // claimed into the selected month. Money carried forward but left unspent stays
 // preserved (it becomes income that's still sitting there), so it never
 // multiplies and never silently shrinks.
-function computeBufferSummary(allTxs, year, month) {
+function computeBufferSummary(allTxs, year, month, savingsIds) {
   const selectedIndex = year * 12 + month
   const map = new Map()
 
   allTxs.forEach((t) => {
+    // Skip before opening a month bucket, so a savings-only month does not
+    // become the latest month with a zero leftover.
+    if (isSavingsAdjustment(t, savingsIds)) return
     const d = new Date(`${t.date}T00:00:00`)
     const idx = d.getFullYear() * 12 + d.getMonth()
     if (!map.has(idx)) map.set(idx, { index: idx, income: 0, expense: 0, claimedIn: 0 })
@@ -192,11 +196,22 @@ export default function Dashboard() {
     return () => { cancelled = true }
   }, [user.id])
 
+  // Savings wallets (active or not). A failed wallet fetch leaves this empty, so
+  // those rows keep counting until we know which wallets are savings.
+  const savingsIds = useMemo(() => {
+    const ids = new Set()
+    for (const w of walletInfo.wallets) {
+      if (w.kind === 'savings' && w.id) ids.add(w.id)
+    }
+    return ids
+  }, [walletInfo.wallets])
+
   const totals = useMemo(() => {
     let income = 0
     let expense = 0
     const byCategory = {}
     txs.forEach((t) => {
+      if (isSavingsAdjustment(t, savingsIds)) return
       const inc = Number(t.income) || 0
       const exp = Number(t.expense) || 0
       income += inc
@@ -223,15 +238,18 @@ export default function Dashboard() {
       newBuffer,
       byCategory
     }
-  }, [txs])
+  }, [txs, savingsIds])
 
   const bufferSummary = useMemo(
-    () => computeBufferSummary(allTxs, year, month),
-    [allTxs, year, month]
+    () => computeBufferSummary(allTxs, year, month, savingsIds),
+    [allTxs, year, month, savingsIds]
   )
 
   // Kind split for this month. left stays total income − total expense (same as totals.net).
-  const monthSummary = useMemo(() => summarize(txs, kinds), [txs, kinds])
+  const monthSummary = useMemo(
+    () => summarize(txs.filter((t) => !isSavingsAdjustment(t, savingsIds)), kinds),
+    [txs, kinds, savingsIds]
+  )
 
   const savingsWallets = walletInfo.status === 'ready'
     ? walletInfo.wallets.filter((w) => w.kind === 'savings')
@@ -281,7 +299,7 @@ export default function Dashboard() {
         .order('date', { ascending: false })
       if (fetchErr) { await notify({ title: 'Something went wrong', message: 'Could not verify buffer: ' + fetchErr.message, tone: 'danger' }); return }
 
-      const available = computeBufferSummary(fresh || [], year, month).availableFromPast
+      const available = computeBufferSummary(fresh || [], year, month, savingsIds).availableFromPast
       if (amount > available + 0.009) {
         await notify({
           title: 'Amount too high',

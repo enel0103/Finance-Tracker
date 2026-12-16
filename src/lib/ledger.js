@@ -23,6 +23,17 @@ export const RECONCILIATION_CATEGORY = 'Reconciliation' // income if a wallet ha
 export const FX_FEE_CATEGORY = 'Transaction Fee'        // expense: conversion fee + rate gap
 export const FX_GAIN_CATEGORY = 'FX gain'               // income: conversion came out better than the average rate
 
+// Reconciliation on a savings wallet corrects interest or drift inside savings.
+// Buffer math ignores both its income and its expense. savingsIds is a Set of
+// wallet ids (accounts.kind === 'savings'). An empty set, or no wallet, does not skip.
+export function isSavingsAdjustment(tx, savingsIds) {
+  if (!tx || !savingsIds || typeof savingsIds.has !== 'function') return false
+  if (String(tx.category || '').trim().toLowerCase() !== RECONCILIATION_CATEGORY.toLowerCase()) return false
+  const id = tx.account_id
+  if (id == null || id === '') return false
+  return savingsIds.has(id)
+}
+
 // kinds: the parsed category_kinds setting ({} if none). Unknown names are 'spending'.
 export function kindOf(category, kinds = {}) {
   return kinds[category] || DEFAULT_CATEGORY_KINDS[category] || 'spending'
