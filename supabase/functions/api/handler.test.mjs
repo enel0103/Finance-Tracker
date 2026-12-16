@@ -221,4 +221,69 @@ r = await call('POST', '/transactions', { category: 'Food', amount: 16, date: '2
 ok(r.s === 201 && r.j.transactions.length === 1 && r.j.transactions[0].account === 'Cash', 'default cash response ' + JSON.stringify(r.j.transactions && r.j.transactions[0]))
 stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
 ok(stored && stored.account_id === cashId, 'default cash account_id ' + JSON.stringify(stored && stored.account_id))
+
+// Source wallet on income: from_account (name) or from_account_id (id), same resolution as account.
+// Maya is already inactive, so an omitted destination is the active Cash wallet.
+r = await call('POST', '/transactions', { category: 'Food', amount: 8, date: '2026-09-01' })
+ok(r.s === 201 && r.j.transactions[0].account === 'Cash' && r.j.transactions[0].from_account == null && r.j.transactions[0].from_account_id == null, 'old payload no source ' + JSON.stringify(r.j.transactions[0]))
+stored = tables.transactions.find((x) => x.id === r.j.transactions[0].id)
+ok(stored && stored.account_id === cashId && stored.from_account_id == null, 'old payload stored ' + JSON.stringify(stored && stored.from_account_id))
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 500, date: '2026-09-02', account: 'cash', from_account: 'bpi' })
+ok(r.s === 201 && r.j.transactions[0].type === 'income' && r.j.transactions[0].account === 'Cash' && r.j.transactions[0].from_account === 'BPI' && r.j.transactions[0].from_account_id === bpiId, 'source by name ' + JSON.stringify(r.j.transactions[0]))
+const sourceId = r.j.transactions[0].id
+stored = tables.transactions.find((x) => x.id === sourceId)
+ok(stored && stored.account_id === cashId && stored.from_account_id === bpiId && stored.income === 500 && stored.expense === 0, 'source stored ' + JSON.stringify(stored && { account_id: stored.account_id, from_account_id: stored.from_account_id }))
+r = await call('GET', '/transactions?from=2026-09-02&to=2026-09-02')
+ok(r.s === 200 && r.j.transactions.some((t) => t.id === sourceId && t.from_account_id === bpiId && t.from_account === 'BPI' && t.account === 'Cash'), 'source listed ' + JSON.stringify(r.j.transactions))
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 40, date: '2026-09-03', account: cashId, from_account_id: bpiId })
+ok(r.s === 201 && r.j.transactions[0].account === 'Cash' && r.j.transactions[0].from_account === 'BPI' && r.j.transactions[0].from_account_id === bpiId, 'source by id ' + JSON.stringify(r.j.transactions[0]))
+const sourceId2 = r.j.transactions[0].id
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 15, date: '2026-09-04', from_account: 'BPI' })
+ok(r.s === 201 && r.j.transactions[0].account === 'Cash' && r.j.transactions[0].from_account_id === bpiId && r.j.transactions[0].from_account === 'BPI', 'source uses default dest ' + JSON.stringify(r.j.transactions[0]))
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 16, date: '2026-09-10', account: 'GCash', from_account: 'BPI', from_account_id: bpiId })
+ok(r.s === 201 && r.j.transactions[0].account === 'GCash' && r.j.transactions[0].from_account_id === bpiId && r.j.transactions[0].from_account === 'BPI', 'source id and name ' + JSON.stringify(r.j.transactions[0]))
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 5, date: '2026-09-11', account: 'GCash', from_account: 'BPI', from_account_id: cashId })
+ok(r.s === 400 && /same wallet/i.test(r.j.error), 'source fields disagree ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-09-11'), 'disagree not stored')
+
+r = await call('POST', '/transactions', { category: 'Food', amount: 12, date: '2026-09-05', account: 'Cash', from_account: 'BPI' })
+ok(r.s === 400 && /only allowed on income/i.test(r.j.error), 'expense source rejected ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-09-05'), 'expense source not stored')
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 20, currency: 'USD', fx_rate: 58, account: 'Wise', from_account: 'BPI', date: '2026-09-06' })
+ok(r.s === 400 && /same currency/i.test(r.j.error), 'source currency mismatch ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-09-06'), 'currency mismatch not stored')
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 21, date: '2026-09-07', account: 'Cash', from_account: 'Cash' })
+ok(r.s === 400 && /cannot be the same as the destination/i.test(r.j.error), 'source same wallet ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-09-07'), 'same wallet not stored')
+
+r = await call('POST', '/transactions', { category: 'Salary', amount: 22, date: '2026-09-08', account: 'Cash', from_account: 'Maya' })
+ok(r.s === 400 && /not active/i.test(r.j.error), 'source inactive ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-09-08'), 'inactive source not stored')
+
+r = await call('PATCH', '/transactions/' + sourceId, { amount: 480 })
+ok(r.s === 200 && r.j.after.amount === 480 && r.j.after.type === 'income' && r.j.after.from_account_id === bpiId && r.j.after.from_account === 'BPI' && r.j.after.account === 'Cash', 'patch amount keeps source ' + JSON.stringify(r.j.after))
+r = await call('PATCH', '/transactions/' + sourceId, { category: 'Food' })
+ok(r.s === 200 && r.j.before.from_account_id === bpiId && r.j.before.from_account === 'BPI' && r.j.after.type === 'expense' && r.j.after.amount === 480 && r.j.after.from_account_id == null && r.j.after.from_account == null && r.j.after.account === 'Cash', 'patch expense clears source ' + JSON.stringify(r.j))
+stored = tables.transactions.find((x) => x.id === sourceId)
+ok(stored && stored.from_account_id == null && stored.income === 0 && stored.expense === 480 && stored.account_id === cashId, 'patch expense stored ' + JSON.stringify(stored && { from: stored.from_account_id, income: stored.income, expense: stored.expense }))
+
+r = await call('PATCH', '/transactions/' + sourceId2, { from_account: null })
+ok(r.s === 200 && r.j.after.type === 'income' && r.j.after.from_account_id == null && r.j.after.from_account == null && r.j.after.account === 'Cash', 'patch null clears source ' + JSON.stringify(r.j.after))
+stored = tables.transactions.find((x) => x.id === sourceId2)
+ok(stored && stored.from_account_id == null && stored.account_id === cashId, 'patch null stored')
+
+r = await call('PATCH', '/accounts/' + cashId, { is_active: false })
+ok(r.s === 200 && r.j.after.is_active === false, 'deactivate cash')
+r = await call('POST', '/transactions', { category: 'Salary', amount: 9, date: '2026-09-09', from_account: 'BPI' })
+ok(r.s === 400 && /destination wallet is required/i.test(r.j.error), 'source needs dest ' + JSON.stringify(r.j))
+ok(!tables.transactions.some((x) => x.date === '2026-09-09'), 'missing dest not stored')
+r = await call('PATCH', '/accounts/' + cashId, { is_active: true })
+ok(r.s === 200 && r.j.after.is_active === true, 'reactivate cash')
 console.log(`pass ${pass} fail ${fail}`)
