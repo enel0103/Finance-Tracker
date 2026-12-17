@@ -1,24 +1,118 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   HandCoins, Plus, Pencil, Trash2, Check, X,
   BellOff, BellRing, ChevronDown, ChevronUp, CalendarDays
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
+import { fetchAll } from '../lib/fetchAll'
+import { markSynced, useRefresh } from '../lib/useRefresh'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { formatPeso, todayISO } from '../lib/utils.js'
 import { fetchWallets, lastWalletId } from '../lib/ledger.js'
-import { isPushSupported, getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
+import { newTransactionId } from '../lib/addTransaction.js'
+import { openingDateError } from '../lib/transactionActivity.js'
+import { getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
 
 const REMIND_PRESETS = [3, 7, 10, 14, 30]
 const LOAN_CATEGORY = 'Loan'
 
-function loanTxMoney(amount, accountId) {
+function loanExpense(fields) {
   return {
-    account_id: accountId || null,
+    date: fields.date_lent,
+    expense: fields.amount,
+    income: 0,
+    category: LOAN_CATEGORY,
+    notes: `Lent to ${fields.borrower}${fields.notes ? ` — ${fields.notes}` : ''}`,
+    account_id: fields.account_id || null,
     currency: 'PHP',
-    original_amount: amount,
+    original_amount: fields.amount,
     fx_rate: 1,
+  }
+}
+
+async function checkLoan(userId, loan) {
+  const { data, error } = await supabase.from('loans').select('*')
+    .eq('id', loan.id).eq('user_id', userId).maybeSingle()
+  if (error) throw error
+  if (!data || Object.keys(loan).some(key => loan[key] !== data[key])) {
+    throw new Error('This loan changed elsewhere. Review the latest loan before trying again.')
+  }
+  if (loan.deduct !== !!loan.lend_tx_id || (loan.deduct && loan.is_settled) !== !!loan.repay_tx_id) {
+    throw new Error('Check the missing or invalid transaction link for this loan.')
+  }
+}
+
+// An error-free response can still mean no row matched. Never advance the
+// loan record unless the linked expense and any repayment were accounted for.
+async function checkedWrite(query, count = 1) {
+  const { data, error, status } = await query.select('id')
+  if (error || data?.length !== count) {
+    const rejected = (status >= 400 && status < 500 && status !== 408) || (!error && data?.length === 0)
+    const message = rejected
+      ? error?.message || 'A record is missing or changed. Review the loan and its transactions.'
+      : 'Save unconfirmed. Check Loans and Transactions before trying again.'
+    throw Object.assign(new Error(message), { rejected })
+  }
+}
+
+// A missing draft means delete. A missing original means create. Settlement
+// itself uses the single database operation below.
+async function writeLoan(userId, original, fields, draftIds) {
+  if (original) {
+    if (fields && original.is_settled) throw new Error('Undo the settlement before editing this loan.')
+    await checkLoan(userId, original)
+  }
+  const linkedIds = [original?.lend_tx_id, original?.repay_tx_id].filter(Boolean)
+  const linked = query => query.eq('user_id', userId).eq('category', LOAN_CATEGORY).in('id', linkedIds)
+  let lend_tx_id = original?.lend_tx_id || null
+  let undo
+  if (linkedIds.length) {
+    const { data: rows, error } = await linked(supabase.from('transactions').select('*'))
+    if (error) throw error
+    if (rows?.length !== linkedIds.length || rows.some(row =>
+      Number(row.id === lend_tx_id ? row.expense : row.income) !== Number(original.amount))) {
+      throw new Error('Check the missing or invalid linked transactions before changing this loan.')
+    }
+    if (!fields?.deduct) {
+      await checkedWrite(linked(supabase.from('transactions').delete()), linkedIds.length)
+      undo = () => checkedWrite(supabase.from('transactions').insert(rows), rows.length)
+      lend_tx_id = null
+    } else {
+      const next = loanExpense(fields)
+      const previous = Object.fromEntries(Object.keys(next).map(key => [key, rows[0][key]]))
+      await checkedWrite(linked(supabase.from('transactions').update(next))
+        .eq('expense', original.amount).eq('date', previous.date))
+      undo = () => checkedWrite(linked(supabase.from('transactions').update(previous))
+        .eq('expense', next.expense).eq('date', next.date).eq('notes', next.notes))
+    }
+  } else if (fields?.deduct) {
+    lend_tx_id = draftIds.expense
+    await checkedWrite(supabase.from('transactions').insert({
+      id: lend_tx_id, user_id: userId, ...loanExpense(fields)
+    }))
+    undo = () => checkedWrite(supabase.from('transactions').delete()
+      .eq('id', lend_tx_id).eq('user_id', userId).eq('category', LOAN_CATEGORY))
+  }
+
+  try {
+    const loans = supabase.from('loans')
+    if (original) {
+      const query = fields ? loans.update({ ...fields, lend_tx_id }) : loans.delete()
+      await checkedWrite(query.eq('id', original.id).eq('user_id', userId)
+        .eq('is_settled', original.is_settled).eq('deduct', original.deduct)
+        .eq('amount', original.amount).eq('date_lent', original.date_lent))
+    } else {
+      await checkedWrite(loans.insert({ ...fields, id: draftIds.loan, user_id: userId, is_settled: false, lend_tx_id }))
+    }
+  } catch (error) {
+    // A lost response may have committed. Undo only a definite rejection.
+    if (undo && error.rejected) {
+      try { await undo() } catch {
+        throw new Error('Could not restore the linked transactions. Review Loans and Transactions before trying again.')
+      }
+    }
+    throw error
   }
 }
 
@@ -30,16 +124,8 @@ function defaultPhpWalletId(phpWallets) {
   return phpWallets[0]?.id || ''
 }
 
-function phpWalletChoices(phpWallets, allWallets, selectedId) {
-  const list = [...(phpWallets || [])]
-  if (selectedId && !list.some((w) => w.id === selectedId)) {
-    const extra = (allWallets || []).find((w) => w.id === selectedId && w.currency === 'PHP')
-    if (extra) list.push(extra)
-  }
-  return list
-}
-
 function defaultRepayWalletId(choices, loan) {
+  if (choices.some(w => w.id === loan.repay_account_id)) return loan.repay_account_id
   const gcash = choices.find((w) => w.name === 'GCash')
   if (gcash) return gcash.id
   if (loan.account_id && choices.some((w) => w.id === loan.account_id)) return loan.account_id
@@ -63,12 +149,15 @@ function LoanStatusBadge({ dateLent, remindEveryDays }) {
   return <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{days}d ago</span>
 }
 
-function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCancel }) {
+function LoanForm({ initial: source, phpWallets, allWallets, walletsReady, onSave, onCancel }) {
+  // Keep the loan we began editing for comparison if the bot edits it on resume.
+  const [initial] = useState(source)
+  const [draftIds] = useState(() => ({ loan: newTransactionId(), expense: newTransactionId() }))
   const [borrower, setBorrower] = useState(initial?.borrower || '')
   const [amount, setAmount] = useState(initial?.amount ?? '')
   const [dateLent, setDateLent] = useState(initial?.date_lent || todayISO())
   const [remindDays, setRemindDays] = useState(initial?.remind_every_days || 7)
-  const [customDays, setCustomDays] = useState('')
+  const [customDays, setCustomDays] = useState(initial?.remind_every_days ?? '')
   const [useCustom, setUseCustom] = useState(
     initial ? !REMIND_PRESETS.includes(initial.remind_every_days) : false
   )
@@ -76,23 +165,28 @@ function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCan
   const [deduct, setDeduct] = useState(initial?.deduct ?? true)
   const [accountId, setAccountId] = useState(initial?.account_id || '')
   const [saving, setSaving] = useState(false)
-  const isEditing = !!initial
-  const walletChoices = phpWalletChoices(phpWallets, allWallets, accountId || initial?.account_id)
+  // A pre-wallet loan must stay unassigned when only its note changes.
+  const legacy = initial?.deduct && !initial.account_id
+  const unavailable = accountId && !phpWallets.some(wallet => wallet.id === accountId)
+  const needsWallet = !accountId && !legacy && allWallets.length > 0
+  const walletError = walletsReady && deduct && (
+    unavailable || needsWallet
+      ? 'Choose an active PHP wallet or turn off the deduction.'
+      : openingDateError(phpWallets, { account_id: accountId, date: dateLent })
+  )
 
   useEffect(() => {
-    if (!deduct || accountId || !walletChoices.length) return
-    const preferred = initial?.account_id && walletChoices.some((w) => w.id === initial.account_id)
-      ? initial.account_id
-      : defaultPhpWalletId(walletChoices)
-    if (preferred) setAccountId(preferred)
-  }, [deduct, accountId, walletChoices, initial])
+    if (walletsReady && deduct && !accountId && !legacy && phpWallets.length) {
+      setAccountId(defaultPhpWalletId(phpWallets))
+    }
+  }, [walletsReady, deduct, accountId, legacy, phpWallets])
 
   const effectiveDays = useCustom ? (Number(customDays) || remindDays) : remindDays
 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (useCustom && (!Number(customDays) || Number(customDays) < 1)) return
-    if (deduct && !walletsReady) return
+    if (saving || !walletsReady || walletError || initial?.is_settled || !borrower.trim()) return
     setSaving(true)
     await onSave({
       borrower: borrower.trim(),
@@ -102,7 +196,7 @@ function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCan
       notes: notes.trim() || null,
       deduct,
       account_id: deduct ? (accountId || null) : null,
-    })
+    }, initial, draftIds)
     setSaving(false)
   }
 
@@ -128,6 +222,7 @@ function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCan
             required
             min="1"
             step="0.01"
+            disabled={initial?.is_settled}
             className="input"
             placeholder="0.00"
             value={amount}
@@ -139,6 +234,7 @@ function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCan
           <input
             type="date"
             required
+            disabled={initial?.is_settled}
             className="input"
             value={dateLent}
             onChange={(e) => setDateLent(e.target.value)}
@@ -214,27 +310,31 @@ function LoanForm({ initial, phpWallets, allWallets, walletsReady, onSave, onCan
         </span>
       </label>
 
-      {deduct && !initial?.is_settled && walletChoices.length > 0 && (
+      {deduct && !initial?.is_settled && (phpWallets.length > 0 || unavailable) && (
         <div>
           <label className="label">Wallet</label>
           <select
             className="input"
+            aria-label="Wallet"
             value={accountId}
             onChange={(e) => setAccountId(e.target.value)}
-            required
+            required={!legacy}
           >
-            {walletChoices.map((w) => (
+            {legacy && <option value="">No wallet</option>}
+            {unavailable && <option value={accountId} disabled>Wallet unavailable</option>}
+            {phpWallets.map((w) => (
               <option key={w.id} value={w.id}>{w.name}</option>
             ))}
           </select>
         </div>
       )}
+      {walletError && <p role="alert" className="text-sm text-expense">{walletError}</p>}
 
       <div className="flex gap-2 justify-end">
-        <button type="button" onClick={onCancel} className="btn-ghost">
+        <button type="button" disabled={saving} onClick={onCancel} className="btn-ghost">
           <X className="w-4 h-4" /> Cancel
         </button>
-        <button type="submit" disabled={saving || (deduct && !initial?.is_settled && !walletsReady)} className="btn-primary">
+        <button type="submit" disabled={saving || !walletsReady || !!walletError || initial?.is_settled} className="btn-primary">
           <Check className="w-4 h-4" /> {saving ? 'Saving…' : 'Save'}
         </button>
       </div>
@@ -258,14 +358,30 @@ export default function Loans() {
   const [pushLoading, setPushLoading] = useState(false)
   const [pushMsg, setPushMsg] = useState('')
 
+  const refresh = useRefresh()
+  const [readError, setReadError] = useState('')
+  const revision = useRef(0)
   const loadLoans = useCallback(async () => {
-    const { data } = await supabase
-      .from('loans')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('date_lent', { ascending: false })
-    setLoans(data || [])
-    setLoading(false)
+    const current = ++revision.current
+    setWalletsReady(false)
+    try {
+      const [data, accounts] = await Promise.all([
+        fetchAll(() => supabase.from('loans').select('*', { count: 'exact' })
+          .eq('user_id', user.id).order('date_lent', { ascending: false })),
+        fetchWallets(user.id, { includeInactive: true })
+      ])
+      if (current !== revision.current) return
+      setLoans(data)
+      setWallets(accounts)
+      setWalletsReady(true)
+      setReadError('')
+      markSynced()
+    } catch {
+      if (current !== revision.current) return
+      setReadError('Could not sync loans and wallets. Check your connection and retry.')
+    } finally {
+      if (current === revision.current) setLoading(false)
+    }
   }, [user.id])
 
   const checkPushStatus = useCallback(async () => {
@@ -276,184 +392,83 @@ export default function Loans() {
   useEffect(() => {
     loadLoans()
     checkPushStatus()
-  }, [loadLoans, checkPushStatus])
-
-  useEffect(() => {
-    let cancelled = false
-    fetchWallets(user.id, { includeInactive: true })
-      .then((list) => { if (!cancelled) setWallets(list || []) })
-      .catch(() => { if (!cancelled) setWallets([]) })
-      .finally(() => { if (!cancelled) setWalletsReady(true) })
-    return () => { cancelled = true }
-  }, [user.id])
+    return () => { revision.current++ }
+  }, [loadLoans, checkPushStatus, refresh])
 
   const phpWallets = wallets.filter((w) => w.is_active && w.currency === 'PHP')
+  const repayWallets = phpWallets.filter(w => !w.opening_date || w.opening_date <= todayISO())
+  const canRepay = repayWallets.some(w => w.id === settleAccountId)
   const walletName = (id) => (id ? wallets.find((w) => w.id === id)?.name || '' : '')
 
-  const addLoan = async (fields) => {
-    let lend_tx_id = null
-    // If deducting, record a Loan expense on the date lent first.
-    if (fields.deduct) {
-      const { data: tx, error: txErr } = await supabase
-        .from('transactions')
-        .insert({
-          date: fields.date_lent,
-          category: LOAN_CATEGORY,
-          income: 0,
-          expense: fields.amount,
-          notes: `Lent to ${fields.borrower}${fields.notes ? ` — ${fields.notes}` : ''}`,
-          user_id: user.id,
-          ...loanTxMoney(fields.amount, fields.account_id),
-        })
-        .select('id')
-        .single()
-      if (txErr) { await notify({ title: 'Something went wrong', message: 'Failed to record loan expense: ' + txErr.message, tone: 'danger' }); return }
-      lend_tx_id = tx.id
+  const [writing, setWriting] = useState(false)
+  const ready = walletsReady && !writing
+
+  const saveLoan = async (fields, original, draftIds) => {
+    if (!ready) return
+    setWriting(true)
+    try {
+      await writeLoan(user.id, original, fields, draftIds)
+      if (!original) setShowAdd(false)
+      else if (fields) setEditingId(null)
+    } catch (error) {
+      await notify({ title: 'Check loan changes', message: error.message, tone: 'danger' })
+    } finally {
+      await loadLoans()
+      setWriting(false)
     }
-
-    const { error } = await supabase
-      .from('loans')
-      .insert({ ...fields, user_id: user.id, is_settled: false, lend_tx_id })
-    if (error) {
-      // Roll back the transaction we just created so we don't orphan it.
-      if (lend_tx_id) await supabase.from('transactions').delete().eq('id', lend_tx_id)
-      await notify({ title: 'Something went wrong', message: 'Failed to save loan: ' + error.message, tone: 'danger' })
-      return
-    }
-    setShowAdd(false)
-    loadLoans()
-  }
-
-  const updateLoan = async (id, fields, loan) => {
-    let lend_tx_id = loan.lend_tx_id
-
-    // Settled loans: never touch transactions (repayment already recorded).
-    if (!loan.is_settled) {
-      const wasDeducting = loan.deduct
-      const nowDeducting = fields.deduct
-      const lendNote = `Lent to ${fields.borrower}${fields.notes ? ` — ${fields.notes}` : ''}`
-
-      if (!wasDeducting && nowDeducting) {
-        // OFF -> ON: create the Loan expense now.
-        const { data: tx, error: txErr } = await supabase
-          .from('transactions')
-          .insert({ date: fields.date_lent, category: LOAN_CATEGORY, income: 0, expense: fields.amount, notes: lendNote, user_id: user.id, ...loanTxMoney(fields.amount, fields.account_id) })
-          .select('id').single()
-        if (txErr) { await notify({ title: 'Something went wrong', message: 'Failed to record loan expense: ' + txErr.message, tone: 'danger' }); return }
-        lend_tx_id = tx.id
-      } else if (wasDeducting && !nowDeducting) {
-        // ON -> OFF: remove the linked expense.
-        if (loan.lend_tx_id) await supabase.from('transactions').delete().eq('id', loan.lend_tx_id).eq('user_id', user.id)
-        lend_tx_id = null
-      } else if (wasDeducting && nowDeducting && loan.lend_tx_id) {
-        // Still deducting: keep the expense in sync with amount/date/notes.
-        await supabase.from('transactions')
-          .update({
-            date: fields.date_lent,
-            expense: fields.amount,
-            notes: lendNote,
-            account_id: fields.account_id || null,
-            original_amount: fields.amount,
-            currency: 'PHP',
-            fx_rate: 1,
-          })
-          .eq('id', loan.lend_tx_id).eq('user_id', user.id)
-      }
-    }
-
-    const { error } = await supabase
-      .from('loans')
-      .update({ ...fields, lend_tx_id })
-      .eq('id', id).eq('user_id', user.id)
-    if (error) { await notify({ title: 'Something went wrong', message: 'Failed to save loan: ' + error.message, tone: 'danger' }); return }
-    setEditingId(null); loadLoans()
   }
 
   const deleteLoan = async (loan) => {
+    const current = revision.current
     const ok = await confirm({
       title: 'Delete loan?',
       message: `This will permanently remove the loan record for ${loan.borrower}${loan.deduct ? ' and its linked transactions' : ''}.`,
       confirmText: 'Delete',
       tone: 'danger',
     })
-    if (!ok) return
-    // Clean up any linked transactions (the money-out and any repayment).
-    const txIds = [loan.lend_tx_id, loan.repay_tx_id].filter(Boolean)
-    if (txIds.length) {
-      await supabase.from('transactions').delete().in('id', txIds).eq('user_id', user.id)
-    }
-    const { error } = await supabase.from('loans').delete().eq('id', loan.id).eq('user_id', user.id)
-    if (error) { await notify({ title: 'Something went wrong', message: 'Failed to delete loan: ' + error.message, tone: 'danger' }); return }
-    loadLoans()
+    if (ok && current === revision.current) await saveLoan(null, loan)
   }
 
-  const settleLoan = async (loan, accountId = null) => {
-    const ok = await confirm({
-      title: 'Mark as paid?',
-      message: `Mark the loan to ${loan.borrower} as settled (paid back)?${loan.deduct ? ' The amount will be added back to your money.' : ''}`,
-      confirmText: 'Mark paid',
-    })
-    if (!ok) return false
-    const settledAt = todayISO()
-    let repay_tx_id = null
-    // If this loan was deducted, add the money back as Loan income on settle date.
-    if (loan.deduct) {
-      const { data: tx, error: txErr } = await supabase
-        .from('transactions')
-        .insert({
-          date: settledAt,
-          category: LOAN_CATEGORY,
-          income: loan.amount,
-          expense: 0,
-          notes: `Repaid by ${loan.borrower}`,
-          user_id: user.id,
-          ...loanTxMoney(loan.amount, accountId),
-        })
-        .select('id')
-        .single()
-      if (txErr) { await notify({ title: 'Something went wrong', message: 'Failed to record repayment: ' + txErr.message, tone: 'danger' }); return false }
-      repay_tx_id = tx.id
+  const changeSettlement = async (loan, paid, accountId = null) => {
+    if (!ready) return
+    if (paid) {
+      const current = revision.current
+      const ok = await confirm({
+        title: 'Mark as paid?',
+        message: `Mark the loan to ${loan.borrower} as settled (paid back)?${loan.deduct ? ' The amount will be added back to your money.' : ''}`,
+        confirmText: 'Mark paid',
+      })
+      if (!ok || current !== revision.current) return
     }
-    const patch = { is_settled: true, settled_at: settledAt, repay_tx_id }
-    if (loan.deduct) patch.repay_account_id = accountId || null
-    const { error } = await supabase
-      .from('loans')
-      .update(patch)
-      .eq('id', loan.id).eq('user_id', user.id)
-    if (error) {
-      if (repay_tx_id) await supabase.from('transactions').delete().eq('id', repay_tx_id)
-      await notify({ title: 'Something went wrong', message: 'Failed to settle loan: ' + error.message, tone: 'danger' })
-      return false
+    setWriting(true)
+    try {
+      await checkLoan(user.id, loan)
+      const { error } = await supabase.rpc('set_loan_settlement', {
+        p_user_id: user.id, p_loan_id: loan.id, p_settled: paid,
+        p_date: paid ? todayISO() : null, p_account_id: accountId || null
+      })
+      if (error) throw error
+      setSettleLoanId(null)
+    } catch (error) {
+      await notify({ title: 'Check loan status', message: error.message, tone: 'danger' })
+    } finally {
+      await loadLoans()
+      setWriting(false)
     }
-    loadLoans()
-    return true
   }
 
   const askSettle = (loan) => {
-    const choices = phpWalletChoices(phpWallets, wallets, loan.account_id)
-    if (!loan.deduct || choices.length === 0) {
-      settleLoan(loan, null)
+    if (!ready) return
+    if (!loan.deduct || (!wallets.length && !loan.account_id)) {
+      changeSettlement(loan, true)
       return
     }
-    setSettleAccountId(defaultRepayWalletId(choices, loan))
-    setSettleLoanId(loan.id)
-  }
-
-  const confirmSettle = async (loan) => {
-    const ok = await settleLoan(loan, settleAccountId || null)
-    if (ok) setSettleLoanId(null)
-  }
-
-  const unsettleLoan = async (loan) => {
-    // Remove the repayment income transaction if there was one.
-    if (loan.repay_tx_id) {
-      await supabase.from('transactions').delete().eq('id', loan.repay_tx_id).eq('user_id', user.id)
+    if (!repayWallets.length) {
+      notify({ title: 'Check repayment wallet', message: 'Choose an active PHP wallet open today to receive this repayment.' })
+      return
     }
-    const { error } = await supabase.from('loans')
-      .update({ is_settled: false, settled_at: null, repay_tx_id: null, repay_account_id: null })
-      .eq('id', loan.id).eq('user_id', user.id)
-    if (error) { await notify({ title: 'Something went wrong', message: 'Failed to un-settle loan: ' + error.message, tone: 'danger' }); return }
-    loadLoans()
+    setSettleAccountId(defaultRepayWalletId(repayWallets, loan))
+    setSettleLoanId(loan.id)
   }
 
   const handlePushToggle = async () => {
@@ -490,11 +505,12 @@ export default function Loans() {
           <h1 className="text-2xl font-bold tracking-tight">Loans</h1>
           <p className="text-sm text-slate-500">Track money you've lent out and get periodic reminders</p>
         </div>
-        <button onClick={() => { setShowAdd(true); setEditingId(null); setSettleLoanId(null) }} className="btn-primary flex-shrink-0 whitespace-nowrap">
+        <button disabled={writing} onClick={() => { setShowAdd(true); setEditingId(null); setSettleLoanId(null) }} className="btn-primary flex-shrink-0 whitespace-nowrap">
           <Plus className="w-4 h-4" /> Add loan
         </button>
       </div>
 
+      {readError && <div role="alert" className="text-expense">{readError} <button className="underline" onClick={loadLoans}>Retry</button></div>}
       {/* Summary */}
       {activeLoans.length > 0 && (
         <div className="card flex items-center gap-4">
@@ -570,8 +586,8 @@ export default function Loans() {
           <LoanForm
             phpWallets={phpWallets}
             allWallets={wallets}
-            walletsReady={walletsReady}
-            onSave={addLoan}
+            walletsReady={ready}
+            onSave={saveLoan}
             onCancel={() => setShowAdd(false)}
           />
         </div>
@@ -580,7 +596,7 @@ export default function Loans() {
       {/* Active loans */}
       {loading ? (
         <div className="text-sm text-slate-400 text-center py-8">Loading…</div>
-      ) : activeLoans.length === 0 && !showAdd ? (
+      ) : !readError && activeLoans.length === 0 && !showAdd ? (
         <div className="card text-center py-10 space-y-2">
           <CalendarDays className="w-8 h-8 text-slate-300 mx-auto" />
           <p className="text-slate-500 text-sm">No active loans. Add one to start tracking.</p>
@@ -596,8 +612,8 @@ export default function Loans() {
                     initial={loan}
                     phpWallets={phpWallets}
                     allWallets={wallets}
-                    walletsReady={walletsReady}
-                    onSave={(fields) => updateLoan(loan.id, fields, loan)}
+                    walletsReady={ready}
+                    onSave={saveLoan}
                     onCancel={() => setEditingId(null)}
                   />
                 </>
@@ -629,6 +645,7 @@ export default function Loans() {
                   <div className="flex items-center gap-1 flex-shrink-0">
                     <button
                       onClick={() => askSettle(loan)}
+                      disabled={!ready}
                       className="icon-btn text-slate-400 hover:text-emerald-500 hover:bg-emerald-500/10"
                       aria-label="Mark settled"
                       title="Mark as settled (paid back)"
@@ -637,6 +654,7 @@ export default function Loans() {
                     </button>
                     <button
                       onClick={() => { setEditingId(loan.id); setShowAdd(false); setSettleLoanId(null) }}
+                      disabled={!ready}
                       className="icon-btn text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800"
                       aria-label="Edit"
                     >
@@ -644,6 +662,7 @@ export default function Loans() {
                     </button>
                     <button
                       onClick={() => deleteLoan(loan)}
+                      disabled={!ready}
                       className="icon-btn text-slate-400 hover:text-expense hover:bg-expense/10"
                       aria-label="Delete"
                     >
@@ -657,16 +676,18 @@ export default function Loans() {
                       <label className="label">Repaid into</label>
                       <select
                         className="input"
+                        aria-label="Repaid into"
                         value={settleAccountId}
                         onChange={(e) => setSettleAccountId(e.target.value)}
                       >
-                        {phpWalletChoices(phpWallets, wallets, loan.account_id).map((w) => (
+                        {!canRepay && <option value={settleAccountId} disabled>Choose an available wallet</option>}
+                        {repayWallets.map((w) => (
                           <option key={w.id} value={w.id}>{w.name}</option>
                         ))}
                       </select>
                     </div>
                     <button type="button" onClick={() => setSettleLoanId(null)} className="btn-ghost">Cancel</button>
-                    <button type="button" onClick={() => confirmSettle(loan)} className="btn-primary">Mark paid</button>
+                    <button type="button" disabled={!ready || !canRepay} onClick={() => changeSettlement(loan, true, settleAccountId)} className="btn-primary">Mark paid</button>
                   </div>
                 )}
                 </>
@@ -703,7 +724,8 @@ export default function Loans() {
                   </div>
                   <div className="flex gap-1">
                     <button
-                      onClick={() => unsettleLoan(loan)}
+                      onClick={() => changeSettlement(loan, false)}
+                      disabled={!ready}
                       className="icon-btn text-slate-400 hover:text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-900/20"
                       aria-label="Mark unsettled"
                       title="Mark as unsettled"
@@ -712,6 +734,7 @@ export default function Loans() {
                     </button>
                     <button
                       onClick={() => deleteLoan(loan)}
+                      disabled={!ready}
                       className="icon-btn text-slate-400 hover:text-expense hover:bg-expense/10"
                       aria-label="Delete"
                     >

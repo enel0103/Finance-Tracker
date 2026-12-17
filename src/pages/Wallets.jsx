@@ -1,29 +1,31 @@
-import { paycheckWallets, wiseRate } from '../../supabase/functions/_shared/paycheck.ts'
+import { isHubTransfer, paycheckWallets, wiseRate } from '../../supabase/functions/_shared/paycheck.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeftRight, Check, Pencil, Plus, Scale, Wallet, X } from 'lucide-react'
 import { supabase } from '../lib/supabase'
+import { newTransactionId } from '../lib/addTransaction.js'
+import { fetchAll } from '../lib/fetchAll.js'
+import { markSynced, useRefresh } from '../lib/useRefresh.js'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
 import MonthSelector from '../components/MonthSelector.jsx'
 import { monthRange, todayISO } from '../lib/utils.js'
-import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '../lib/constants.js'
 import {
   FX_FEE_CATEGORY,
   FX_GAIN_CATEGORY,
-  RECONCILIATION_CATEGORY,
   fetchRates,
   fetchWallets,
   formatMoney,
+  dealRate,
   round2,
   saveRate,
+  storedRate,
   transferGapPhp,
   walletPhp,
   walletTotals
 } from '../lib/ledger.js'
 
 const PRESET_CURRENCIES = ['PHP', 'USD']
-const CUSTOM_KEY = 'custom_categories'
 
 function formatRate(rate) {
   const n = Number(rate)
@@ -82,16 +84,32 @@ function rateSourceLabel(source) {
   if (source === 'latest') return 'latest rate'
   if (source === 'opening') return 'opening rate'
   if (source === 'typed') return 'rate you entered'
+  if (source === 'saved') return 'saved with this transfer'
+  if (source === 'deal') return 'from the amounts entered'
   return ''
 }
 
 // Prices a transfer the way it will be saved. Same-currency gaps use the from wallet's book rate.
-function priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, typedTo }) {
+function priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, typedTo, initial }) {
   const sentN = round2(sent)
   const recvN = round2(received)
   const feeN = round2(Number(fee) || 0)
   const same = fromW.currency === toW.currency
-  const bookInfo = bookRateOf(fromW, rates)
+  const sameWallets = initial?.from_account_id === fromW.id && initial?.to_account_id === toW.id
+  const sameMoney = sameWallets && sentN === Number(initial.from_amount)
+    && recvN === Number(initial.to_amount) && feeN === Number(initial.fee_amount)
+  if (sameMoney) {
+    // Old transfers can predate book_rate/to_rate. Keep their original gap.
+    const gap = round2(Number(initial.gapTx?.expense || 0) - Number(initial.gapTx?.income || 0))
+    return {
+      sentN, recvN, feeN, same, sameMoney, gap,
+      book: initial.book_rate ?? null, toRate: initial.to_rate ?? null,
+      bookSource: 'saved', toSource: 'saved'
+    }
+  }
+  const bookInfo = sameWallets && initial.book_rate != null
+    ? { rate: Number(initial.book_rate), source: 'saved' }
+    : bookRateOf(fromW, rates)
   const executed = wiseRate(fromW, toW, sentN, recvN, feeN)
   let book = executed ?? bookInfo.rate
   let bookSource = executed ? 'deal' : bookInfo.source
@@ -103,8 +121,10 @@ function priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, type
 
   let toRate = null
   let toSource = 'missing'
-  const toInfo = toRateOf(toW, rates)
-  const needsToRate = !same && toW.currency !== 'PHP' && toInfo.rate == null
+  const toInfo = sameWallets && initial.to_rate != null
+    ? { rate: Number(initial.to_rate), source: 'saved' }
+    : toRateOf(toW, rates)
+  const needsToRate = !same && fromW.currency !== 'PHP' && toW.currency !== 'PHP' && toInfo.rate == null
   if (toW.currency === 'PHP') {
     toRate = 1
     toSource = 'php'
@@ -114,6 +134,9 @@ function priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, type
   } else if (toInfo.rate != null) {
     toRate = toInfo.rate
     toSource = toInfo.source
+  } else if (fromW.currency === 'PHP' && recvN > 0 && sentN > 0) {
+    toRate = dealRate(fromW.currency, toW.currency, sentN, recvN, feeN)?.rate ?? null
+    toSource = 'deal'
   } else if (Number(typedTo) > 0) {
     toRate = Number(typedTo)
     toSource = 'typed'
@@ -131,29 +154,13 @@ function priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, type
     })
   }
 
-  return { sentN, recvN, feeN, same, book, bookSource, toRate, toSource, needsFromRate, needsToRate, gap }
-}
-
-// PHP per 1 unit of the foreign side. USD→PHP uses what arrived over what was converted.
-function dealRate(fromCur, toCur, sentN, recvN, feeN) {
-  if (!(sentN > 0) || !(recvN > 0)) return null
-  if (fromCur !== 'PHP' && toCur === 'PHP') {
-    const base = round2(sentN - feeN)
-    if (!(base > 0)) return null
-    return { currency: fromCur, rate: recvN / base }
-  }
-  if (fromCur === 'PHP' && toCur !== 'PHP') {
-    return { currency: toCur, rate: sentN / recvN }
-  }
-  return null
+  return { sentN, recvN, feeN, same, sameMoney, book, bookSource, toRate, toSource, needsFromRate, needsToRate, gap }
 }
 
 function effectiveLabel(fromW, toW, sentN, recvN, feeN) {
   if (!fromW || !toW || fromW.currency === toW.currency) return null
   const deal = dealRate(fromW.currency, toW.currency, sentN, recvN, feeN)
-  if (deal) return `1 ${deal.currency} = ${formatMoney(deal.rate, 'PHP').replace(/\.00$/, '')}`.includes('₱')
-    ? `1 ${deal.currency} = ₱${formatRate(deal.rate)}`
-    : null
+  if (deal) return `1 ${deal.currency} = ₱${formatRate(deal.rate)}`
   const base = round2(sentN - feeN)
   if (!(base > 0) || !(recvN > 0)) return null
   return `1 ${fromW.currency} = ${formatRate(recvN / base)} ${toW.currency}`
@@ -161,7 +168,9 @@ function effectiveLabel(fromW, toW, sentN, recvN, feeN) {
 
 async function countWalletActivity(userId, walletId) {
   const filters = [
+    supabase.from('wallet_checks').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('account_id', walletId),
     supabase.from('transactions').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('account_id', walletId),
+    supabase.from('transactions').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('from_account_id', walletId),
     supabase.from('transfers').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('from_account_id', walletId),
     supabase.from('transfers').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('to_account_id', walletId)
   ]
@@ -171,131 +180,44 @@ async function countWalletActivity(userId, walletId) {
   return { error: null, count: results.reduce((sum, row) => sum + (row.count || 0), 0) }
 }
 
-async function ensureCustomCategory(userId, name, type) {
-  const { data, error } = await supabase
-    .from('settings')
-    .select('value')
-    .eq('user_id', userId)
-    .eq('key', CUSTOM_KEY)
-    .maybeSingle()
-  if (error) return { error, added: false }
-
-  let list = []
-  if (data?.value) {
-    try {
-      const parsed = JSON.parse(data.value)
-      if (!Array.isArray(parsed)) return { error: { message: 'Categories setting is not a list.' }, added: false }
-      list = parsed
-    } catch {
-      return { error: { message: 'Categories setting could not be read.' }, added: false }
-    }
-  }
-
-  const known = new Set([
-    ...INCOME_CATEGORIES.map((item) => item.toLowerCase()),
-    ...EXPENSE_CATEGORIES.map((item) => item.toLowerCase()),
-    ...list.map((item) => String(item?.name || '').toLowerCase())
-  ])
-  if (known.has(name.toLowerCase())) return { error: null, added: false }
-
-  const { error: writeError } = await supabase.from('settings').upsert(
-    { user_id: userId, key: CUSTOM_KEY, value: JSON.stringify([...list, { name, type }]) },
-    { onConflict: 'user_id,key' }
-  )
-  return { error: writeError, added: !writeError }
-}
-
-async function saveTransferRecord(userId, input, existing) {
-  const fields = {
-    date: input.date,
-    from_account_id: input.fromW.id,
-    to_account_id: input.toW.id,
-    from_amount: input.sentN,
-    to_amount: input.recvN,
-    fee_amount: input.feeN,
-    notes: input.notes
-  }
-  const abs = round2(Math.abs(input.gap))
-  const wantGap = abs >= 0.01
-  let added = false
+// The transfer, its optional gap and any rate update commit together.
+async function saveTransferRecord(userId, id, input, existing) {
+  const { fromW, toW, sentN, recvN, feeN, sameMoney, date, gap } = input
   let gapRow = null
-
-  if (wantGap) {
-    const loss = input.gap > 0
-    const ensured = await ensureCustomCategory(
-      userId,
-      loss ? FX_FEE_CATEGORY : FX_GAIN_CATEGORY,
-      loss ? 'expense' : 'income'
-    )
-    if (ensured.error) return { error: ensured.error, added: false }
-    added = ensured.added
-    const php = round2(abs * 1)
+  if (sameMoney) {
+    if (existing.fee_tx_id && !existing.gapTx) {
+      throw new Error('Reload the transfer to check its linked entry.')
+    }
+    if (existing.gapTx) gapRow = { ...existing.gapTx, date }
+  } else if (Math.abs(gap) >= 0.01) {
+    const loss = gap > 0
     gapRow = {
-      date: input.date,
+      id: existing?.fee_tx_id || newTransactionId(),
+      date,
       category: loss ? FX_FEE_CATEGORY : FX_GAIN_CATEGORY,
-      income: loss ? 0 : php,
-      expense: loss ? php : 0,
-      notes: `FX gap: ${input.fromW.name} → ${input.toW.name}`,
+      income: loss ? 0 : -gap,
+      expense: loss ? gap : 0,
+      notes: `FX gap: ${fromW.name} → ${toW.name}`,
       account_id: null,
       currency: 'PHP',
-      original_amount: abs,
+      original_amount: Math.abs(gap),
       fx_rate: 1
     }
   }
-
-  if (!existing) {
-    let feeTxId = null
-    if (gapRow) {
-      const { data, error } = await supabase
-        .from('transactions')
-        .insert({ ...gapRow, user_id: userId })
-        .select('id')
-        .single()
-      if (error) return { error, added }
-      feeTxId = data.id
-    }
-    const { error } = await supabase.from('transfers').insert({ ...fields, fee_tx_id: feeTxId, user_id: userId })
-    if (error) {
-      if (feeTxId) await supabase.from('transactions').delete().eq('id', feeTxId).eq('user_id', userId)
-      return { error, added }
-    }
-    return { error: null, added }
-  }
-
-  const oldId = existing.fee_tx_id || null
-  if (wantGap && oldId) {
-    const { error: txErr } = await supabase.from('transactions').update(gapRow).eq('id', oldId).eq('user_id', userId)
-    if (txErr) return { error: txErr, added }
-    const { error } = await supabase.from('transfers').update({ ...fields, fee_tx_id: oldId }).eq('id', existing.id).eq('user_id', userId)
-    return { error, added }
-  }
-  if (wantGap && !oldId) {
-    const { data, error: txErr } = await supabase
-      .from('transactions')
-      .insert({ ...gapRow, user_id: userId })
-      .select('id')
-      .single()
-    if (txErr) return { error: txErr, added }
-    const { error } = await supabase.from('transfers').update({ ...fields, fee_tx_id: data.id }).eq('id', existing.id).eq('user_id', userId)
-    if (error) {
-      await supabase.from('transactions').delete().eq('id', data.id).eq('user_id', userId)
-      return { error, added }
-    }
-    return { error: null, added }
-  }
-
-  const { error } = await supabase.from('transfers').update({ ...fields, fee_tx_id: null }).eq('id', existing.id).eq('user_id', userId)
-  if (error) return { error, added }
-  if (oldId) {
-    const { error: delErr } = await supabase.from('transactions').delete().eq('id', oldId).eq('user_id', userId)
-    if (delErr) {
-      return {
-        error: { message: 'The transfer was updated, but the old gap entry is still there. ' + delErr.message },
-        added
-      }
-    }
-  }
-  return { error: null, added }
+  const deal = !sameMoney && dealRate(fromW.currency, toW.currency, sentN, recvN, feeN)
+  const { error } = await supabase.rpc('write_ledger_entries', {
+    p_user_id: userId,
+    p_transfer: {
+      id, date, from_account_id: fromW.id, to_account_id: toW.id,
+      from_currency: fromW.currency, to_currency: toW.currency,
+      from_amount: sentN, to_amount: recvN, fee_amount: feeN, fee_tx_id: gapRow?.id || null,
+      book_rate: input.book, to_rate: input.toRate, plan_action: input.planAction, notes: input.notes
+    },
+    p_entries: gapRow ? [gapRow] : [],
+    p_rates: deal ? { [deal.currency]: { rate: deal.rate, date } } : {},
+    p_previous: existing
+  })
+  if (error) throw error
 }
 
 function Modal({ title, onClose, children }) {
@@ -479,7 +401,7 @@ function WalletForm({ userId, initial, onSave, onToggleActive, onCancel }) {
       </p>
       {currencyState === 'locked' && (
         <p className="text-xs text-slate-500">
-          Currency can't be changed because this wallet already has entries or transfers.
+          Currency is fixed after the first entry, transfer or balance check.
         </p>
       )}
       {currencyState === 'unknown' && (
@@ -508,8 +430,11 @@ function WalletForm({ userId, initial, onSave, onToggleActive, onCancel }) {
   )
 }
 
-function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesChanged, onCancel }) {
+function TransferForm({ userId, wallets, rates, initial, onSaved, onCancel, loading, loadError }) {
   const active = wallets.filter((w) => w.is_active)
+  // A retry of an uncertain write reuses the same primary key.
+  const [transferId] = useState(() => initial?.id || newTransactionId())
+  const [action, setAction] = useState(initial?.plan_action || '')
   const roles = paycheckWallets(active)
   const [fromId, setFromId] = useState(initial?.from_account_id || roles?.hub.id || active[0]?.id || '')
   const [toId, setToId] = useState(() => {
@@ -532,6 +457,13 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
   const fromW = wallets.find((w) => w.id === fromId) || null
   const toW = wallets.find((w) => w.id === toId) || null
   const sameCurrency = !!(fromW && toW && fromW.currency === toW.currency)
+  const hubTransfer = roles && isHubTransfer(fromW, toW)
+  const eligibleAction = !hubTransfer && sameCurrency && fromW.currency === 'PHP' && fromW.kind !== toW.kind
+    ? (toW.kind === 'savings' ? 'save' : 'release') : null
+  const previousAction = initial?.from_account_id === fromId && initial?.to_account_id === toId
+    ? initial?.plan_action : null
+  const planAction = action || null
+  const earliest = [fromW?.opening_date, toW?.opening_date].filter(Boolean).sort().at(-1)
   const wasSame = useRef(sameCurrency)
 
   useEffect(() => {
@@ -546,7 +478,7 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
   }, [sent, fee, sameCurrency, receivedTouched, fromId, toId])
 
   const priced = fromW && toW
-    ? priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, typedTo })
+    ? priceTransfer({ fromW, toW, sent, received, fee, rates, typedFrom, typedTo, initial })
     : null
   const effectText = priced ? effectiveLabel(fromW, toW, priced.sentN, priced.recvN, priced.feeN) : null
 
@@ -567,9 +499,11 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (saving || loading || loadError) return
     setError('')
     if (!fromW || !toW) { setError('Pick both wallets.'); return }
     if (fromW.id === toW.id) { setError('Pick two different wallets.'); return }
+    if (date < earliest) { setError(`Both wallets must be open. Choose ${shortDate(earliest)} or later.`); return }
     if (!walletAllowed(fromW.id, initial?.from_account_id) || !walletAllowed(toW.id, initial?.to_account_id)) {
       setError('Both wallets have to be active.')
       return
@@ -577,7 +511,12 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
     if (!(priced.sentN > 0)) { setError('Amount sent must be more than zero.'); return }
     if (!(priced.recvN > 0)) { setError('Amount received must be more than zero.'); return }
     if (priced.feeN < 0) { setError("Fee can't be negative."); return }
-    if (priced.feeN > priced.sentN) { setError("Fee can't be more than the amount sent."); return }
+    if (priced.feeN >= priced.sentN) { setError('Fee must be less than the amount sent.'); return }
+    if (planAction && planAction !== eligibleAction &&
+        !(planAction === previousAction && priced.sameMoney && date === initial.date)) {
+      setError('The wallet kinds changed. Review the monthly plan before saving.')
+      return
+    }
     if (priced.needsFromRate && !(priced.book > 0)) {
       setError(`Enter what 1 ${fromW.currency} was worth in PHP.`)
       return
@@ -589,23 +528,18 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
     if (priced.gap == null) { setError('Enter the amounts to continue.'); return }
 
     setSaving(true)
-    const result = await saveTransferRecord(userId, {
-      ...priced,
-      fromW,
-      toW,
-      date,
-      notes: notes.trim() || null
-    }, initial || null)
-    if (result.added) await onCategoriesChanged?.()
-    if (result.error) {
+    try {
+      await saveTransferRecord(userId, transferId, {
+        ...priced, fromW, toW, date, planAction, notes: notes.trim() || null
+      }, initial || null)
+    } catch (err) {
       setSaving(false)
-      setError(result.error.message || 'Could not save the transfer.')
+      setError(err.code === '23505'
+        ? 'This transfer may already be saved. Close and check your transfer list.'
+        : err.message || 'Could not confirm the transfer. Check the list before retrying.')
       return
     }
-    const deal = dealRate(fromW.currency, toW.currency, priced.sentN, priced.recvN, priced.feeN)
-    if (deal) await saveRate(userId, deal.currency, deal.rate, date)
-    await onSaved()
-    setSaving(false)
+    await onSaved(Math.abs(priced.gap) >= 0.01)
   }
 
   const gap = priced?.gap
@@ -615,14 +549,39 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
     <form onSubmit={handleSubmit} className="space-y-3">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
-          <label htmlFor="transfer-from" className="label">From</label>
+          <div className="flex items-baseline justify-between">
+            <label htmlFor="transfer-from" className="label">From</label>
+            <button
+              type="button"
+              aria-label="Swap wallets"
+              disabled={saving || !fromW?.is_active || !toW?.is_active}
+              onClick={() => {
+                setFromId(toId)
+                setToId(fromId)
+                setAction('')
+                if (!sameCurrency) {
+                  setSent('')
+                  setReceived('')
+                  setFee('0')
+                  setTypedFrom('')
+                  setTypedTo('')
+                  setReceivedTouched(false)
+                }
+              }}
+              className="text-xs font-medium text-emerald-700 dark:text-emerald-400 disabled:opacity-50"
+            >
+              Swap
+            </button>
+          </div>
           <select
-            id="transfer-from" className="input"
+            id="transfer-from"
+            className="input"
             required
             value={fromId}
             onChange={(e) => {
               const id = e.target.value
               setFromId(id)
+              setAction('')
               if (id === toId) {
                 const other = active.find((w) => w.id !== id)
                 setToId(other?.id || '')
@@ -640,10 +599,11 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
         <div>
           <label htmlFor="transfer-to" className="label">To</label>
           <select
-            id="transfer-to" className="input"
+            id="transfer-to"
+            className="input"
             required
             value={toId}
-            onChange={(e) => setToId(e.target.value)}
+            onChange={(e) => { setToId(e.target.value); setAction('') }}
           >
             <option value="" disabled>Choose</option>
             {choices(toId, fromId).map((w) => (
@@ -656,11 +616,12 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
         <div>
           <label htmlFor="transfer-sent" className="label">Amount sent{fromW ? ` (${fromW.currency})` : ''} *</label>
           <input
+            id="transfer-sent"
             type="number"
             required
             min="0"
             step="0.01"
-            id="transfer-sent" className="input"
+            className="input"
             placeholder="0.00"
             value={sent}
             onChange={(e) => setSent(e.target.value)}
@@ -669,11 +630,12 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
         <div>
           <label htmlFor="transfer-received" className="label">Amount received{toW ? ` (${toW.currency})` : ''} *</label>
           <input
+            id="transfer-received"
             type="number"
             required
             min="0"
             step="0.01"
-            id="transfer-received" className="input"
+            className="input"
             placeholder="0.00"
             value={received}
             onChange={(e) => { setReceivedTouched(true); setReceived(e.target.value) }}
@@ -682,21 +644,46 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
         <div>
           <label htmlFor="transfer-fee" className="label">Fee{fromW ? ` (${fromW.currency})` : ''}</label>
           <input
+            id="transfer-fee"
             type="number"
             min="0"
             step="0.01"
-            id="transfer-fee" className="input"
+            className="input"
             value={fee}
             onChange={(e) => setFee(e.target.value)}
           />
         </div>
         <div>
-          <label className="label">Date</label>
-          <input type="date" required className="input" value={date} onChange={(e) => setDate(e.target.value)} />
+          <label htmlFor="transfer-date" className="label">Date</label>
+          <input id="transfer-date" type="date" required min={earliest} className="input" value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
+        {hubTransfer && !planAction && (
+          <p className="sm:col-span-2 text-sm text-slate-500">
+            {fromW.id === roles.hub.id ? 'MariBank top-up. Leave the fee at zero for a free transfer.' : 'Funds move into your buffer savings at MariBank.'}
+            {' '}Only the fee counts as an expense. No new income.
+          </p>
+        )}
+        {priced && (eligibleAction || previousAction || planAction) && (
+          <div className="sm:col-span-2">
+            <label htmlFor="transfer-plan" className="label">Monthly plan</label>
+            <select id="transfer-plan" className="input" value={planAction || ''} onChange={e => setAction(e.target.value)}>
+              <option value="">Just move money</option>
+              {eligibleAction && <option value={eligibleAction}>{eligibleAction === 'save' ? 'Set aside for savings' : 'Release to this month'}</option>}
+              {previousAction && previousAction !== eligibleAction && <option value={previousAction}>Keep original allocation</option>}
+              {planAction && planAction !== previousAction && planAction !== eligibleAction && <option value={planAction} disabled>Review allocation</option>}
+            </select>
+            <p aria-live="polite" className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {!planAction ? 'Only fees or gains change this month’s remainder.'
+                : planAction === 'save'
+                  ? `Counts ${formatMoney(priced.recvN)} as saved. ${roles ? 'Monthly remainder' : 'Buffer'} decreases by ${formatMoney(priced.sentN)} including fees.`
+                  : `Releases ${formatMoney(priced.sentN)} from savings. ${roles ? 'Monthly remainder' : 'Buffer'} increases by ${formatMoney(priced.recvN)} after fees.`}
+            </p>
+          </div>
+        )}
         <div className="sm:col-span-2">
-          <label className="label">Notes (optional)</label>
+          <label htmlFor="transfer-notes" className="label">Notes (optional)</label>
           <input
+            id="transfer-notes"
             type="text"
             maxLength={200}
             className="input"
@@ -761,25 +748,31 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
               {rateSourceLabel(priced.toSource) ? ` (${rateSourceLabel(priced.toSource)})` : ''}.
             </div>
           )}
+          {!priced.same && gap != null && priced.book != null && (
+            <div className="text-xs text-slate-500">
+              Bank fee {formatMoney(priced.feeN, fromW.currency)} · Estimated FX {gap >= round2(priced.feeN * priced.book) ? 'loss' : 'gain'} {formatMoney(Math.abs(gap - round2(priced.feeN * priced.book)))}
+            </div>
+          )}
           {gap == null ? (
             <div className="text-xs text-slate-500">Enter the amounts and the rate to see the gap.</div>
           ) : Math.abs(gap) < 0.01 ? (
             <div className="text-xs text-slate-500">No gap to record.</div>
           ) : gap > 0 ? (
-            <div className="text-expense">Gap {formatMoney(gap)} — records a Transaction Fee</div>
+            <div className="text-expense">Net cost {formatMoney(gap)} · Transaction Fee</div>
           ) : (
-            <div className="text-income">Gap {formatMoney(gap)} — records an FX gain</div>
+            <div className="text-income">Net gain {formatMoney(-gap)} · FX gain</div>
           )}
         </div>
       )}
 
-      {error && <p className="text-sm text-expense">{error}</p>}
+      {loadError && <p role="alert" className="text-sm text-expense">Wallet data could not refresh. Reconnect before saving.</p>}
+      {error && <p role="alert" className="text-sm text-expense">{error}</p>}
 
       <div className="flex gap-2 justify-end">
         <button type="button" onClick={onCancel} className="btn-ghost">
           <X className="w-4 h-4" /> Cancel
         </button>
-        <button type="submit" disabled={saving} className="btn-primary">
+        <button type="submit" disabled={saving || loading || !!loadError} className="btn-primary">
           <Check className="w-4 h-4" /> {saving ? 'Saving…' : 'Save'}
         </button>
       </div>
@@ -790,60 +783,84 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCategoriesCh
 function ReconcileForm({ userId, wallet, rates, onSaved, onCancel }) {
   const foreign = wallet.currency !== 'PHP'
   const latest = rates[wallet.currency]
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date())
   const [actual, setActual] = useState('')
   const [rate, setRate] = useState(latest?.rate != null ? String(Number(latest.rate)) : '')
-  const [date, setDate] = useState(todayISO())
+  const [date, setDate] = useState(today)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [preview, setPreview] = useState(null)
+  const [retry, setRetry] = useState(0)
+  const refresh = useRefresh()
+  const validDate = date && date >= wallet.opening_date && date <= today
 
+  // POST the preview to PostgreSQL. A balance fetched for another date (or
+  // before a resume) must never enable Save for the current statement.
+  useEffect(() => {
+    if (!validDate) return
+    let cancelled = false
+    const read = async () => {
+      try {
+        const { data, error } = await supabase.rpc('wallet_balance_at', {
+          p_user_id: userId, p_account_id: wallet.id, p_date: date
+        })
+        if (error) throw error
+        if (data == null || !Number.isFinite(Number(data))) throw new Error('Wallet balance unavailable.')
+        if (!cancelled) setPreview({ date, retry, refresh, balance: Number(data) })
+      } catch (err) {
+        if (!cancelled) setPreview({ date, retry, refresh, error: err.message || 'Balance check failed.' })
+      }
+    }
+    read()
+    return () => { cancelled = true }
+  }, [date, validDate, userId, wallet.id, retry, refresh])
+
+  const current = validDate && preview?.date === date && preview.retry === retry && preview.refresh === refresh
+    ? preview : null
   const actualN = actual === '' || Number.isNaN(Number(actual)) ? null : round2(actual)
-  const diff = actualN == null ? null : round2(actualN - round2(wallet.balance))
-  const fx = foreign ? Number(rate) : 1
+  const diff = actualN == null || current?.balance == null ? null : round2(actualN - current.balance)
+  const fx = foreign ? storedRate(rate) : 1
   const php = diff == null || (foreign && !(fx > 0)) ? null : round2(round2(Math.abs(diff)) * fx)
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (saving || diff == null) return
     setError('')
-    if (actualN == null) { setError('Enter the amount you actually have.'); return }
-    if (diff === 0) { setError('That already matches the recorded balance.'); return }
-    if (foreign && !(fx > 0)) { setError(`Enter the rate in PHP for 1 ${wallet.currency}.`); return }
-
-    const original = round2(Math.abs(diff))
-    const phpAmount = round2(original * fx)
-    const positive = diff > 0
+    if (foreign && diff !== 0 && !(fx > 0)) { setError(`Enter the rate in PHP for 1 ${wallet.currency}.`); return }
     setSaving(true)
-    const { error: insertError } = await supabase.from('transactions').insert({
-      date,
-      category: RECONCILIATION_CATEGORY,
-      income: positive ? phpAmount : 0,
-      expense: positive ? 0 : phpAmount,
-      notes: `Reconciliation: balance set to ${formatMoney(actualN, wallet.currency)}`,
-      user_id: userId,
-      account_id: wallet.id,
-      currency: wallet.currency,
-      original_amount: original,
-      fx_rate: fx
-    })
-    if (insertError) {
+    try {
+      const { error } = await supabase.rpc('reconcile_wallet', {
+        p_user_id: userId, p_account_id: wallet.id, p_date: date, p_actual: actualN,
+        p_currency: wallet.currency, p_kind: wallet.kind,
+        p_expected: current.balance, p_fx_rate: diff === 0 ? null : fx,
+        p_notes: `Reconciliation: balance set to ${formatMoney(actualN, wallet.currency)}`
+      })
+      if (error) throw error
+      await onSaved()
+    } catch (err) {
+      setError(err.code === 'PT409' && !err.message?.includes('wallet settings')
+        ? 'The balance changed. Review the new difference before saving.'
+        : err.message || 'Could not confirm the save. Check the balance before retrying.')
+      setRetry(value => value + 1)
+    } finally {
       setSaving(false)
-      setError(insertError.message || 'Could not save the adjustment.')
-      return
     }
-    if (foreign) await saveRate(userId, wallet.currency, fx, date)
-    await onSaved()
-    setSaving(false)
   }
 
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
-      <p className="text-sm text-slate-500">
-        Recorded balance: <span className="font-medium text-slate-700 dark:text-slate-200">{formatMoney(wallet.balance, wallet.currency)}</span>
-      </p>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
-          <label className="label">Amount you have ({wallet.currency}) *</label>
+          <label htmlFor="statement-date" className="label">Statement date</label>
+          <input id="statement-date" type="date" min={wallet.opening_date} max={today} required disabled={saving}
+            className="input" value={date} onChange={(e) => { setDate(e.target.value); setError('') }} />
+        </div>
+        <div>
+          <label htmlFor="statement-actual" className="label">Amount you have ({wallet.currency})</label>
           <input
+            id="statement-actual"
             type="number"
+            disabled={saving}
             required
             step="0.01"
             className="input"
@@ -852,14 +869,12 @@ function ReconcileForm({ userId, wallet, rates, onSaved, onCancel }) {
             onChange={(e) => setActual(e.target.value)}
           />
         </div>
-        <div>
-          <label className="label">Date</label>
-          <input type="date" required className="input" value={date} onChange={(e) => setDate(e.target.value)} />
-        </div>
-        {foreign && (
+        {foreign && diff !== 0 && (
           <div className="sm:col-span-2">
-            <label className="label">Rate (PHP per 1 {wallet.currency}) *</label>
+            <label htmlFor="statement-rate" className="label">Rate (PHP per 1 {wallet.currency}) *</label>
             <input
+              id="statement-rate"
+              disabled={saving}
               type="number"
               required
               min="0"
@@ -878,16 +893,30 @@ function ReconcileForm({ userId, wallet, rates, onSaved, onCancel }) {
         )}
       </div>
 
+      <div aria-live="polite" className="text-sm text-slate-500">
+        {!validDate ? (
+          <span>Choose a date from {shortDate(wallet.opening_date)} through today.</span>
+        ) : !current ? 'Checking the balance…' : current.error ? (
+          <div className="text-expense">
+            {current.error}
+            <button type="button" onClick={() => setRetry(value => value + 1)} className="btn-ghost">Retry</button>
+          </div>
+        ) : (
+          <>Recorded through {shortDate(date)} · <strong className="text-slate-700 dark:text-slate-200">{formatMoney(current.balance, wallet.currency)}</strong></>
+        )}
+      </div>
       {diff != null && (
         <div className="rounded-lg border border-slate-200 dark:border-slate-700 p-3 text-sm">
           {diff === 0 ? (
-            <span className="text-slate-500">Difference: {formatMoney(0, wallet.currency)}. Nothing to record.</span>
+            <span>Balances match. Save the check without creating a transaction.</span>
           ) : (
             <span>
               Difference: <span className={diff > 0 ? 'text-income font-medium' : 'text-expense font-medium'}>{formatMoney(diff, wallet.currency)}</span>
               {php != null && (
                 <span className="block text-xs text-slate-500 mt-1">
-                  Records {formatMoney(php)} as {diff > 0 ? 'income' : 'an expense'} in Reconciliation.
+                  {wallet.kind === 'savings'
+                    ? `Adjusts savings by ${formatMoney(diff > 0 ? php : -php)}. Your monthly remainder stays the same.`
+                    : `Your monthly remainder will ${diff > 0 ? 'increase' : 'decrease'} by ${formatMoney(php)}.`}
                 </span>
               )}
             </span>
@@ -895,14 +924,14 @@ function ReconcileForm({ userId, wallet, rates, onSaved, onCancel }) {
         </div>
       )}
 
-      {error && <p className="text-sm text-expense">{error}</p>}
+      {error && <p role="alert" className="text-sm text-expense">{error}</p>}
 
       <div className="flex gap-2 justify-end">
         <button type="button" onClick={onCancel} className="btn-ghost">
           <X className="w-4 h-4" /> Cancel
         </button>
-        <button type="submit" disabled={saving || diff === 0 || diff == null} className="btn-primary">
-          <Check className="w-4 h-4" /> {saving ? 'Saving…' : 'Save'}
+        <button type="submit" disabled={saving || diff == null} className="btn-primary">
+          <Check className="w-4 h-4" /> {saving ? 'Saving…' : diff === 0 ? 'Save match' : 'Save adjustment'}
         </button>
       </div>
     </form>
@@ -913,7 +942,7 @@ function gapEntryText(tx) {
   if (!tx) return '—'
   const income = Number(tx.income) || 0
   const expense = Number(tx.expense) || 0
-  if (expense > 0) return `${formatMoney(expense)} fee`
+  if (expense > 0) return `${formatMoney(expense)} cost`
   if (income > 0) return `${formatMoney(income)} gain`
   return '—'
 }
@@ -929,7 +958,6 @@ export default function Wallets() {
   const [rates, setRates] = useState({})
   const [transfers, setTransfers] = useState([])
   const [loading, setLoading] = useState(true)
-  const [transfersLoading, setTransfersLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [showInactive, setShowInactive] = useState(false)
   const [walletModal, setWalletModal] = useState(null)
@@ -940,65 +968,49 @@ export default function Wallets() {
   const [rateSaving, setRateSaving] = useState(false)
   const [rateError, setRateError] = useState('')
 
-  const loadWallets = useCallback(async () => {
-    const [list, rateMap] = await Promise.all([
-      fetchWallets(user.id, { includeInactive: true }),
-      fetchRates(user.id)
-    ])
-    setWallets(list)
-    setRates(rateMap || {})
-  }, [user.id])
-
-  const loadTransfers = useCallback(async () => {
-    const { start, end } = monthRange(year, month)
-    const { data, error } = await supabase
-      .from('transfers')
-      .select('*')
-      .eq('user_id', user.id)
-      .gte('date', start)
-      .lt('date', end)
-      .order('date', { ascending: false })
-      .order('created_at', { ascending: false })
-    if (error) throw error
-    const ids = (data || []).map((row) => row.fee_tx_id).filter(Boolean)
-    let byId = {}
-    if (ids.length) {
-      const { data: txs, error: txErr } = await supabase
-        .from('transactions')
-        .select('id, income, expense')
-        .in('id', ids)
-        .eq('user_id', user.id)
-      if (txErr) throw txErr
-      byId = Object.fromEntries((txs || []).map((tx) => [tx.id, tx]))
+  const revision = useRefresh()
+  const sequence = useRef(0)
+  const refreshAll = useCallback(async () => {
+    const request = ++sequence.current
+    setLoading(true)
+    try {
+      const { start, end } = monthRange(year, month)
+      const [list, rateMap, rows] = await Promise.all([
+        fetchWallets(user.id, { includeInactive: true }),
+        fetchRates(user.id),
+        fetchAll(() => supabase.from('transfers').select('*', { count: 'exact' })
+          .eq('user_id', user.id).gte('date', start).lt('date', end)
+          .order('date', { ascending: false }).order('created_at', { ascending: false }))
+      ])
+      // Bounded ID lists keep the GET URL small even for a busy statement.
+      const ids = rows.map(t => t.fee_tx_id).filter(Boolean)
+      const gaps = new Map()
+      for (let i = 0; i < ids.length; i += 75) {
+        if (request !== sequence.current) return
+        const chunk = ids.slice(i, i + 75)
+        const entries = await fetchAll(() => supabase.from('transactions').select('*', { count: 'exact' })
+          .eq('user_id', user.id).in('id', chunk))
+        for (const entry of entries) gaps.set(entry.id, entry)
+      }
+      if (request !== sequence.current) return
+      setWallets(list)
+      setRates(rateMap || {})
+      setTransfers(rows.map(row => ({ ...row, gapTx: gaps.get(row.fee_tx_id) || null })))
+      setLoadError('')
+      markSynced()
+    } catch (err) {
+      if (request !== sequence.current) return
+      setLoadError(err?.message || 'Could not load balances and transfers.')
+      throw err
+    } finally {
+      if (request === sequence.current) setLoading(false)
     }
-    setTransfers((data || []).map((row) => ({
-      ...row,
-      gapTx: row.fee_tx_id ? byId[row.fee_tx_id] || null : null
-    })))
   }, [user.id, year, month])
 
   useEffect(() => {
-    let cancelled = false
-    setLoading(true)
-    loadWallets()
-      .then(() => { if (!cancelled) setLoadError('') })
-      .catch((err) => { if (!cancelled) setLoadError(err?.message || 'Could not load wallets.') })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
-  }, [loadWallets])
-
-  useEffect(() => {
-    let cancelled = false
-    setTransfersLoading(true)
-    loadTransfers()
-      .catch((err) => { if (!cancelled) setLoadError(err?.message || 'Could not load transfers.') })
-      .finally(() => { if (!cancelled) setTransfersLoading(false) })
-    return () => { cancelled = true }
-  }, [loadTransfers])
-
-  const refreshAll = async () => {
-    await Promise.all([loadWallets(), loadTransfers()])
-  }
+    refreshAll().catch(() => {}) // The page shows the error with a retry button.
+    return () => { sequence.current++ }
+  }, [refreshAll, revision])
 
   const active = wallets.filter((w) => w.is_active)
   const roles = paycheckWallets(active)
@@ -1022,7 +1034,7 @@ export default function Wallets() {
       if (error) return error
     }
     setWalletModal(null)
-    try { await loadWallets() } catch (err) {
+    try { await refreshAll() } catch (err) {
       await notify({ title: 'Saved, but the list did not refresh', message: err?.message || 'Reload the page.', tone: 'danger' })
     }
     return null
@@ -1040,22 +1052,26 @@ export default function Wallets() {
     }
     setWalletModal(null)
     if (!wallet.is_active) setShowInactive(true)
-    try { await loadWallets() } catch (err) {
+    try { await refreshAll() } catch (err) {
       await notify({ title: 'Updated, but the list did not refresh', message: err?.message || 'Reload the page.', tone: 'danger' })
     }
   }
 
   const saveManualRate = async (currency) => {
-    const value = Number(rateDraft)
-    if (!(value > 0)) { setRateError('Enter a rate greater than zero.'); return }
+    const value = storedRate(rateDraft)
+    if (!(value > 0)) { setRateError('Use a positive rate up to 1,000,000 with at most six decimals.'); return }
     setRateSaving(true)
     setRateError('')
-    await saveRate(user.id, currency, value, todayISO())
-    try { await loadWallets() } catch (err) {
-      setRateError(err?.message || 'The rate was saved, but the list did not refresh.')
+    try {
+      const result = await saveRate(user.id, currency, value, todayISO())
+      if (result?.error) throw result.error
+      setEditingRate(null)
+      await refreshAll()
+    } catch (err) {
+      setRateError(err?.message || 'Could not confirm the rate. Check it before retrying.')
+    } finally {
+      setRateSaving(false)
     }
-    setRateSaving(false)
-    setEditingRate(null)
   }
 
   return (
@@ -1063,13 +1079,13 @@ export default function Wallets() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Wallets</h1>
-          <p className="text-sm text-slate-500">Places your money sits. A transfer moves money between them and is not income or spending.</p>
+          <p className="text-sm text-slate-500">Check balances and move money. You can also set money aside or release savings to this month.</p>
         </div>
         <div className="flex gap-2">
           <button
             type="button"
             className="btn-ghost flex-1 sm:flex-none"
-            disabled={active.length < 2}
+            disabled={loading || !!loadError || active.length < 2}
             title={active.length < 2 ? 'Add two active wallets to transfer' : 'Transfer'}
             onClick={() => setTransferModal({ transfer: null })}
           >
@@ -1085,12 +1101,13 @@ export default function Wallets() {
         </div>
       </div>
 
-      {loadError && (
-        <div className="card border-red-200 dark:border-red-900 text-sm text-expense">{loadError}</div>
-      )}
-
       {loading ? (
         <div className="text-sm text-slate-400 text-center py-8">Loading…</div>
+      ) : loadError ? (
+        <div role="alert" className="card border-red-200 dark:border-red-900 text-sm text-expense">
+          Balances unavailable. {loadError}
+          <button type="button" className="btn-ghost" onClick={() => refreshAll().catch(() => {})}>Retry</button>
+        </div>
       ) : wallets.length === 0 ? (
         <div className="card text-center py-10 space-y-3">
           <Wallet className="w-8 h-8 text-slate-300 mx-auto" />
@@ -1244,9 +1261,7 @@ export default function Wallets() {
               </div>
               <MonthSelector year={year} month={month} onChange={(y, m) => { setYear(y); setMonth(m) }} />
             </div>
-            {transfersLoading ? (
-              <div className="text-sm text-slate-400 text-center py-6">Loading…</div>
-            ) : transfers.length === 0 ? (
+            {transfers.length === 0 ? (
               <div className="card text-center py-8 text-sm text-slate-500">No transfers this month.</div>
             ) : (
               <div className="space-y-2">
@@ -1272,8 +1287,9 @@ export default function Wallets() {
                             {formatMoney(row.to_amount, to?.currency || 'PHP')}
                           </div>
                           <div className="text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
-                            <span>Fee {formatMoney(row.fee_amount, from?.currency || 'PHP')}</span>
-                            <span>Gap {gapEntryText(row.gapTx)}</span>
+                            {row.plan_action && <span>{row.plan_action === 'save' ? 'Set aside for savings' : 'Released to monthly plan'}</span>}
+                            <span>Bank fee {formatMoney(row.fee_amount, from?.currency || 'PHP')}</span>
+                            {row.gapTx && <span>Net {gapEntryText(row.gapTx)}</span>}
                           </div>
                           {row.notes && <div className="text-xs text-slate-400">{row.notes}</div>}
                         </div>
@@ -1313,11 +1329,12 @@ export default function Wallets() {
             wallets={wallets}
             rates={rates}
             initial={transferModal.transfer}
+            loading={loading}
+            loadError={loadError}
             onCancel={() => setTransferModal(null)}
-            onCategoriesChanged={() => refresh?.()}
-            onSaved={async () => {
+            onSaved={async (hasGap) => {
               setTransferModal(null)
-              try { await refreshAll() } catch (err) {
+              try { await Promise.all([refreshAll(), hasGap && refresh?.()]) } catch (err) {
                 await notify({ title: 'Saved, but the list did not refresh', message: err?.message || 'Reload the page.', tone: 'danger' })
               }
             }}
@@ -1368,6 +1385,9 @@ function WalletCard({ wallet, roleLabel, rates, muted, onEdit, onReconcile, onRe
             )}
           </div>
           <div className="text-base font-semibold tabular-nums">{formatMoney(wallet.balance, wallet.currency)}</div>
+          {wallet.last_checked_date && (
+            <div className="text-xs text-slate-500">Checked through {shortDate(wallet.last_checked_date)}</div>
+          )}
           {wallet.currency !== 'PHP' && (
             <div className="text-xs text-slate-500">
               {value.php == null

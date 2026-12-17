@@ -37,6 +37,12 @@ export default defineConfig({
       }
     })
   ],
+  // Keep the SDK cacheable across changes to the app and its ledger rules.
+  build: {
+    rollupOptions: {
+      output: { manualChunks: { supabase: ['@supabase/supabase-js'] } }
+    }
+  },
   server: {
     port: 5173,
     open: true

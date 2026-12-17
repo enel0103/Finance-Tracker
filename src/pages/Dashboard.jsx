@@ -29,9 +29,9 @@ import {
   walletTotals
 } from '../lib/ledger'
 import {
-  BUFFER_CARRYOVER_CATEGORY, categoryBg
+  categoryBg
 } from '../lib/constants'
-import { loadLedger, useLedger } from '../lib/useLedger'
+import { useLedger } from '../lib/useLedger'
 import MonthSelector from '../components/MonthSelector.jsx'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { useCategories } from '../contexts/CategoriesContext.jsx'
@@ -139,37 +139,12 @@ export default function Dashboard() {
     claimingRef.current = true
     setSavingCarry(true)
     try {
-      const fresh = await loadLedger(user.id)
-      const available = computeBufferSummary(fresh.rows, year, month).availableFromPast
-      if (amount > available + 0.009) {
-        await notify({
-          title: 'Amount too high',
-          message: `You can only add up to ${formatPeso(available)} from your past buffer.`,
-        })
-        setCarryDraft(available > 0 ? available.toFixed(2) : '')
-        reload()
-        return
-      }
-
-      const current = new Date()
-      const date = current.getFullYear() === year && current.getMonth() === month
-        ? todayISO()
-        : `${year}-${String(month + 1).padStart(2, '0')}-01`
-
-      const { error } = await supabase.from('transactions').insert({
-        date,
-        category: BUFFER_CARRYOVER_CATEGORY,
-        income: amount,
-        expense: 0,
-        notes: 'Added from previous month buffers',
-        user_id: user.id
+      const today = todayISO()
+      const { error } = await supabase.rpc('claim_buffer', {
+        p_date: today >= start && today < end ? today : start,
+        p_amount: amount, p_expected: bufferSummary.availableFromPast
       })
-      if (error) {
-        await notify({ title: 'Something went wrong', message: 'Failed to add buffer: ' + error.message, tone: 'danger' })
-        return
-      }
-    } catch (error) {
-      await notify({ title: 'Check available buffer', message: error.message, tone: 'danger' })
+      if (error) await notify({ title: 'Check available buffer', message: error.message, tone: 'danger' })
     } finally {
       setSavingCarry(false)
       claimingRef.current = false

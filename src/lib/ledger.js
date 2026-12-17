@@ -55,18 +55,9 @@ export async function fetchRates(userId) {
 // Remember the latest rate for a currency (called whenever an entry or transfer uses one).
 export async function saveRate(userId, currency, rate, date) {
   if (currency === 'PHP' || !(Number(rate) > 0)) return
-  const rates = await fetchRates(userId)
-  rates[currency] = { rate: Number(rate), date }
-  await supabase.from('settings').upsert(
-    { user_id: userId, key: FX_RATES_SETTING, value: JSON.stringify(rates) },
-    { onConflict: 'user_id,key' }
-  )
-}
-
-export async function fetchCategoryKinds(userId) {
-  const { data } = await supabase.from('settings').select('value')
-    .eq('user_id', userId).eq('key', CATEGORY_KINDS_SETTING).maybeSingle()
-  try { return data ? JSON.parse(data.value) || {} : {} } catch { return {} }
+  return supabase.rpc('merge_fx_rates', {
+    p_user_id: userId, p_rates: { [currency]: { rate: Number(rate), date } }
+  })
 }
 
 // ---------------------------------------------------------------- wallets

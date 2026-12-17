@@ -1,17 +1,22 @@
 import { VooAllocation, VooMode } from '../components/VooAllocation'
-import { useLedger } from '../lib/useLedger'
+import { loadLedger } from '../lib/useLedger'
 import { paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Plus, Trash2, Receipt, Pencil, Check, X, Tags, Settings2, RotateCcw, FileText, CheckSquare } from 'lucide-react'
 import { supabase } from '../lib/supabase'
+import { fetchAll } from '../lib/fetchAll.js'
+import { markSynced, useRefresh } from '../lib/useRefresh.js'
+import { walletActivity, isEditedIncome, openingDateError } from '../lib/transactionActivity.js'
+import { insertOnce, newTransactionId, writeTransaction } from '../lib/addTransaction.js'
 import { formatPeso, monthRange, todayISO } from '../lib/utils'
 import {
   formatMoney,
   lastWalletId,
   rememberWallet,
   RECONCILIATION_CATEGORY,
-  saveRate,
+  round2,
+  storedRate,
   toPhp
 } from '../lib/ledger.js'
 import {
@@ -29,7 +34,10 @@ import { useConfirm } from '../contexts/ConfirmContext.jsx'
 export default function Transactions() {
   const { user } = useAuth()
   const { confirm, notify } = useConfirm()
-  const { allIncome, allExpense, custom, deleted, addCategory, removeCategory, deleteDefault, restoreDefault } = useCategories()
+  const {
+    allIncome, allExpense, custom, deleted, addCategory, removeCategory, deleteDefault, restoreDefault,
+    loading: categoriesLoading, error: categoryError, refresh: refreshCategories
+  } = useCategories()
   const isIncomeCat = (cat) => allIncome.includes(cat)
   const now = new Date()
   const location = useLocation()
@@ -41,15 +49,24 @@ export default function Transactions() {
   // pages or the phone reloading the app in the background.
   const draftKey = `yutori:tx-draft:${user.id}`
   const [draft] = useState(() => (quickAdd ? null : readDraft(draftKey)))
+  const [draftId, setDraftId] = useState(() => draft?.id || newTransactionId())
   const [showManage, setShowManage] = useState(false)
   const [year, setYear] = useState(quickAdd?.year ?? draft?.year ?? now.getFullYear())
   const [month, setMonth] = useState(quickAdd?.month ?? draft?.month ?? now.getMonth())
-  const { entries, wallets, rates, paydays, today, settings, loading, refreshing, error, reload: load } = useLedger(user.id)
-  const { start, end } = monthRange(year, month)
-  const txs = [...entries, ...paydays].filter(t => t.date >= start && t.date < end)
-    .sort((a,b) => b.date.localeCompare(a.date))
-  const walletsReady = !loading && !refreshing && !error
+  const [{ today, settings }, setPlan] = useState({})
+  const [txs, setTxs] = useState([])
+  const [transfers, setTransfers] = useState([])
+  const [loanLinks, setLoanLinks] = useState([])
+  const [feeLinks, setFeeLinks] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const refresh = useRefresh()
+  const [revision, setRevision] = useState(0)
+  const load = () => setRevision(n => n + 1)
   const [showForm, setShowForm] = useState(!!quickAdd || !!draft)
+  const [wallets, setWallets] = useState([])
+  const [rates, setRates] = useState({})
+  const walletsReady = !loading && !loadError && !categoriesLoading && !categoryError
   const [walletFilter, setWalletFilter] = useState('all')
 
   const [form, setForm] = useState(() => ({
@@ -75,14 +92,14 @@ export default function Transactions() {
     try {
       if (showForm && (form.amount || form.notes)) {
         const stored = { ...form, account_id: formWalletId || form.account_id || '', fx_rate: form.fx_rate || '' }
-        localStorage.setItem(draftKey, JSON.stringify({ form: stored, year, month, savedAt: Date.now() }))
+        localStorage.setItem(draftKey, JSON.stringify({ id: draftId, form: stored, year, month, savedAt: Date.now() }))
       } else {
         localStorage.removeItem(draftKey)
       }
     } catch {
       // Storage unavailable (private mode): the draft just won't persist.
     }
-  }, [form, showForm, year, month, formWalletId])
+  }, [form, showForm, year, month, formWalletId, draftId])
 
   // Prefill the rate once we know the wallet's currency. Does not run on each
   // keystroke, so clearing the field stays cleared until the wallet changes.
@@ -126,7 +143,7 @@ export default function Transactions() {
     account_id: '',
     from_account_id: '',
     fx_rate: '',
-    wasIncome: false
+    original: null
   })
   const [savingEdit, setSavingEdit] = useState(false)
 
@@ -142,8 +159,62 @@ export default function Transactions() {
   }
 
   useEffect(() => {
+    // A failed month switch must never display another month's entries.
+    setTxs([])
+    setTransfers([])
+    setEditingId(null)
+    setShowReport(false)
+  }, [user.id, year, month])
+
+  useEffect(() => {
     setSelectedIds(new Set())
-  }, [year, month, walletFilter])
+  }, [user.id, year, month, walletFilter])
+
+  useEffect(() => {
+    let cancelled = false
+    const { start, end } = monthRange(year, month)
+    setLoading(true)
+    const within = t => t.date >= start && t.date < end
+    Promise.all([
+      loadLedger(user.id),
+      fetchAll(() => supabase.from('loans').select('id, lend_tx_id, repay_tx_id', { count: 'exact' })
+        .eq('user_id', user.id))
+    ]).then(([{ entries, transfers: moves, wallets: accounts, rates: rateMap, paydays, today, settings }, loans]) => {
+      if (cancelled) return
+      setPlan({today, settings})
+      setTxs([...entries, ...paydays].filter(within))
+      setTransfers(moves.filter(within))
+      setLoanLinks(loans)
+      setFeeLinks(moves.filter(t => t.fee_tx_id))
+      setWallets(accounts)
+      setRates(rateMap)
+      setLoadError('')
+      markSynced()
+    }).catch(error => {
+      if (cancelled) return
+      setShowReport(false)
+      setLoadError(error.message || 'Check your connection and try again.')
+    }).finally(() => {
+      if (!cancelled) setLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [user.id, year, month, refresh, revision])
+
+  const visibleTxs = useMemo(
+    () => walletActivity(txs, transfers, loanLinks, feeLinks, walletFilter),
+    [txs, transfers, loanLinks, feeLinks, walletFilter]
+  )
+  const editable = useMemo(() => visibleTxs.filter(t => !t.owner), [visibleTxs])
+  const selected = useMemo(() => editable.filter(t => selectedIds.has(t.id)), [editable, selectedIds])
+  const canChange = id => walletsReady && editable.some(t => t.id === id)
+  const allVisibleSelected = editable.length > 0 && selected.length === editable.length
+
+  const validateOpeningDates = async row => {
+    const message = openingDateError(wallets, row)
+    if (!message) return true
+    await notify({ title: 'Check the wallet date', message, tone: 'danger' })
+    return false
+  }
 
   useEffect(() => {
     if (!showForm) return
@@ -176,13 +247,17 @@ export default function Transactions() {
   const handleAdd = async (e) => {
     e.preventDefault()
     const amt = Number(form.amount)
-    if (!walletsReady || !amt || amt <= 0 || !form.category || !form.date) return
+    if (saving || !walletsReady || !amt || amt <= 0 || !form.category || !form.date) return
     const money = moneyFields(wallets, formWalletId, amt, form.fx_rate)
-    if (!money) return
+    if (!money) return notify(invalidAmount)
 
-    setSaving(true)
+    if (!isIncomeCat(form.category) && !allExpense.includes(form.category)) {
+      await notify({ title: 'Choose a category', message: 'This category is no longer available.' })
+      return
+    }
     const isIncome = isIncomeCat(form.category)
     const row = {
+      id: draftId,
       date: form.date,
       category: form.category,
       income: isIncome ? money.php : 0,
@@ -195,16 +270,19 @@ export default function Transactions() {
       original_amount: money.original_amount,
       fx_rate: money.fx_rate
     }
-    const { error } = await supabase.from('transactions').insert(row)
+    if (!(await validateOpeningDates(row))) return
+    setSaving(true)
+    const error = await insertOnce(supabase, row)
     setSaving(false)
 
     if (error) {
-      await notify({ title: 'Something went wrong', message: 'Failed to add: ' + error.message, tone: 'danger' })
+      await notify({ title: 'Check this transaction', message: error, tone: 'danger' })
+      load()
       return
     }
-    if (money.currency !== 'PHP') await saveRate(user.id, money.currency, money.rate, form.date)
     if (money.account_id) rememberWallet(money.account_id)
 
+    setDraftId(newTransactionId())
     setForm({
       date: defaultDateForSelectedMonth(),
       category: form.category,
@@ -219,6 +297,7 @@ export default function Transactions() {
   }
 
   const handleDelete = async (id) => {
+    if (!canChange(id)) return
     const ok = await confirm({
       title: 'Delete transaction?',
       message: 'This will permanently remove this transaction.',
@@ -226,7 +305,7 @@ export default function Transactions() {
       tone: 'danger',
     })
     if (!ok) return
-    const { error } = await supabase.from('transactions').delete().eq('id', id)
+    const { error } = await supabase.from('transactions').delete().eq('id', id).eq('user_id', user.id)
     if (error) {
       await notify({ title: 'Something went wrong', message: 'Failed to delete: ' + error.message, tone: 'danger' })
       return
@@ -235,20 +314,13 @@ export default function Transactions() {
   }
 
   const toggleSelect = (id) => {
+    if (!canChange(id)) return
     setSelectedIds((prev) => {
       const next = new Set(prev)
       next.has(id) ? next.delete(id) : next.add(id)
       return next
     })
   }
-
-  const visibleTxs = txs.filter((t) => {
-    if (walletFilter === 'all') return true
-    if (walletFilter === 'none') return !t.account_id
-    return t.account_id === walletFilter
-  })
-  const editable = visibleTxs.filter(t => !t.voo)
-  const allVisibleSelected = editable.length > 0 && editable.every((t) => selectedIds.has(t.id))
 
   const toggleSelectAll = () => {
     setSelectedIds((prev) => {
@@ -267,16 +339,16 @@ export default function Transactions() {
   }
 
   const handleBulkDelete = async () => {
-    if (selectedIds.size === 0) return
+    if (!walletsReady || selected.length === 0) return
     const ok = await confirm({
-      title: `Delete ${selectedIds.size} transaction${selectedIds.size > 1 ? 's' : ''}?`,
+      title: `Delete ${selected.length} transaction${selected.length > 1 ? 's' : ''}?`,
       message: "This will permanently remove the selected transactions. This can't be undone.",
       confirmText: 'Delete',
       tone: 'danger',
     })
     if (!ok) return
     setBulkDeleting(true)
-    const ids = [...selectedIds]
+    const ids = selected.map(t => t.id)
     const { error } = await supabase
       .from('transactions')
       .delete()
@@ -294,10 +366,11 @@ export default function Transactions() {
   const onEditWallet = (id) => {
     if (id) rememberWallet(id)
     setEditDraft((prev) => {
-      const prevCur = walletCurrency(wallets, prev.account_id)
-      const nextCur = walletCurrency(wallets, id)
+      const prevCur = prev.account_id ? walletCurrency(wallets, prev.account_id) : prev.original.currency
+      const nextCur = id ? walletCurrency(wallets, id) : prev.original.currency || 'PHP'
       let fx_rate = prev.fx_rate || ''
       if (nextCur === 'PHP') fx_rate = ''
+      else if (nextCur === prev.original.currency && nextCur !== prevCur) fx_rate = prev.original.fx_rate
       else if (nextCur !== prevCur || !fx_rate) fx_rate = rates[nextCur]?.rate ?? ''
       const from_account_id = sourceChoices(wallets, id).some((w) => w.id === prev.from_account_id)
         ? prev.from_account_id
@@ -316,6 +389,7 @@ export default function Transactions() {
   }, [walletsReady, wallets, editDraft.account_id, editDraft.from_account_id])
 
   const startEdit = (t) => {
+    if (!canChange(t.id)) return
     const isIncome = Number(t.income) > 0
     const currency = t.currency || 'PHP'
     setEditingId(t.id)
@@ -329,7 +403,7 @@ export default function Transactions() {
       account_id: t.account_id || '',
       from_account_id: t.from_account_id || '',
       fx_rate: currency !== 'PHP' && t.fx_rate != null ? String(t.fx_rate) : '',
-      wasIncome: isIncome
+      original: t
     })
   }
 
@@ -339,17 +413,23 @@ export default function Transactions() {
 
   const saveEdit = async (id) => {
     const amt = Number(editDraft.amount)
-    if (!walletsReady || !amt || amt <= 0 || !editDraft.category || !editDraft.date) return
+    if (!canChange(id) || !amt || amt <= 0 || !editDraft.category || !editDraft.date) return
+    const original = editDraft.original
+    const latest = txs.find(t => t.id === id)
+    if (['category', 'date', 'income', 'expense', 'account_id', 'from_account_id', 'notes', 'currency', 'original_amount', 'fx_rate']
+      .some(field => original[field] !== latest[field])) {
+      await notify({ title: 'Entry changed elsewhere', message: 'Cancel this edit and review the latest entry before changing it.' })
+      return
+    }
     // An id we have not loaded yet must not be saved as "no wallet".
     if (editDraft.account_id && !wallets.some((w) => w.id === editDraft.account_id)) return
-    const money = moneyFields(wallets, editDraft.account_id, amt, editDraft.fx_rate)
-    if (!money) return
+    if (editDraft.category !== original.category && !allIncome.includes(editDraft.category) && !allExpense.includes(editDraft.category)) {
+      return notify({ title: 'Choose a category', message: 'This category is no longer available.' })
+    }
+    const money = moneyFields(wallets, editDraft.account_id, amt, editDraft.fx_rate, original.currency)
+    if (!money) return notify(invalidAmount)
 
-    setSavingEdit(true)
-    // Reconciliation (and only that lock) can be income or expense under one name.
-    const isIncome = editDraft.category === RECONCILIATION_CATEGORY
-      ? !!editDraft.wasIncome
-      : isIncomeCat(editDraft.category)
+    const isIncome = isEditedIncome(original, editDraft.category, allIncome)
     const update = {
       date: editDraft.date,
       category: editDraft.category,
@@ -362,14 +442,23 @@ export default function Transactions() {
       original_amount: money.original_amount,
       fx_rate: money.fx_rate
     }
-    const { error } = await supabase.from('transactions').update(update).eq('id', id)
+    // A note-only edit must never reprice the entry or change either wallet.
+    const notesOnly = update.category === original.category && update.date === original.date &&
+      update.account_id === (original.account_id || null) && update.from_account_id === (original.from_account_id || null) &&
+      amt === Number(original.original_amount ?? (Number(original.income) > 0 ? original.income : original.expense)) &&
+      update.fx_rate === Number(original.fx_rate ?? 1)
+    if (!notesOnly && !(await validateOpeningDates(update))) return
+    setSavingEdit(true)
+    const { error } = notesOnly
+      ? await supabase.from('transactions').update({ notes: update.notes }).eq('id', id).eq('user_id', user.id)
+      : await writeTransaction(supabase, { ...update, id, user_id: user.id }, latest)
     setSavingEdit(false)
 
     if (error) {
       await notify({ title: 'Something went wrong', message: 'Failed to update: ' + error.message, tone: 'danger' })
+      load()
       return
     }
-    if (money.currency !== 'PHP') await saveRate(user.id, money.currency, money.rate, editDraft.date)
     if (money.account_id) rememberWallet(money.account_id)
     setEditingId(null)
     load()
@@ -383,11 +472,14 @@ export default function Transactions() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  const editCurrency = walletCurrency(wallets, editDraft.account_id)
-  const editIsIncome = editDraft.category === RECONCILIATION_CATEGORY
-    ? !!editDraft.wasIncome
-    : isIncomeCat(editDraft.category)
-  const walletName = (id) => (id ? wallets.find((w) => w.id === id)?.name || '' : '')
+  // The API also accepts a foreign amount without an assigned wallet.
+  const editCurrency = editDraft.account_id ? walletCurrency(wallets, editDraft.account_id) : editDraft.original?.currency || 'PHP'
+  const editIsIncome = editDraft.original && isEditedIncome(editDraft.original, editDraft.category, allIncome)
+  const onEditCategory = category => setEditDraft(prev => ({
+    ...prev, category,
+    from_account_id: isEditedIncome(prev.original, category, allIncome) ? prev.from_account_id : ''
+  }))
+  const byWallet = useMemo(() => new Map(wallets.map(w => [w.id, w])), [wallets])
 
   return (
     <div className="space-y-6 pb-16 sm:pb-0">
@@ -396,11 +488,12 @@ export default function Transactions() {
       <div className="flex flex-wrap items-start sm:items-center gap-3">
         <div className="flex-1">
           <h1 className="text-2xl font-bold tracking-tight">Transactions</h1>
-          <p className="text-sm text-slate-500">All income and expenses for the selected month</p>
+          <p className="text-sm text-slate-500">Income, expenses and wallet transfers</p>
         </div>
         <div className="flex items-center gap-1 sm:gap-2 sm:order-last">
           <button
             onClick={() => setShowReport(true)}
+            disabled={!walletsReady}
             className="btn-ghost h-10 sm:h-auto"
             title="Monthly report"
             aria-label="Monthly report"
@@ -410,6 +503,7 @@ export default function Transactions() {
           </button>
           <button
             onClick={() => setShowManage((v) => !v)}
+            disabled={!showManage && (categoriesLoading || !!categoryError)}
             className="btn-ghost h-10 sm:h-auto"
             title="Manage categories"
             aria-label="Manage categories"
@@ -419,6 +513,7 @@ export default function Transactions() {
           </button>
           <button
             onClick={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
+            disabled={!selectMode && (!walletsReady || !!editingId)}
             className="btn-ghost h-10 sm:h-auto"
             title="Select multiple"
             aria-label={selectMode ? 'Cancel selection' : 'Select multiple'}
@@ -435,6 +530,7 @@ export default function Transactions() {
               setShowForm((v) => !v)
             }}
             className="btn-primary hidden sm:inline-flex"
+            disabled={saving}
             aria-label="Add transaction"
           >
             <Plus className="w-4 h-4" />
@@ -468,6 +564,16 @@ export default function Transactions() {
         </div>
       </div>
 
+      {(loadError || categoryError) && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-sm rounded-xl bg-amber-500/10 p-4">
+          <div>
+            <p className="font-medium">Could not sync transactions. Changes are paused.</p>
+            <p className="text-xs">{categoryError || loadError} {visibleTxs.length > 0 && 'Showing the last loaded entries.'}</p>
+          </div>
+          <button className="btn-ghost" disabled={loading || categoriesLoading} onClick={() => { refreshCategories(); load() }}>Retry</button>
+        </div>
+      )}
+
       {roles && today && !showForm && !selectMode && (walletFilter === 'all' || walletFilter === roles.usd.id) && (
         <VooMode userId={user.id} reload={load} settings={settings} today={today} disabled={!walletsReady} />
       )}
@@ -482,7 +588,7 @@ export default function Transactions() {
         </button>
       )}
 
-      {showReport && (
+      {showReport && !categoryError && (
         <TransactionReport
           year={year}
           month={month}
@@ -493,20 +599,22 @@ export default function Transactions() {
       )}
 
       {showManage && (
-        <ManageCategories
-          custom={custom}
-          deleted={deleted}
-          addCategory={addCategory}
-          removeCategory={removeCategory}
-          deleteDefault={deleteDefault}
-          restoreDefault={restoreDefault}
-          onClose={() => setShowManage(false)}
-        />
+        <fieldset disabled={categoriesLoading || !!categoryError} className="min-w-0">
+          <ManageCategories
+            custom={custom}
+            deleted={deleted}
+            addCategory={addCategory}
+            removeCategory={removeCategory}
+            deleteDefault={deleteDefault}
+            restoreDefault={restoreDefault}
+            onClose={() => setShowManage(false)}
+          />
+        </fieldset>
       )}
 
       {showForm && (
         <form onSubmit={handleAdd} className="card space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <fieldset disabled={saving} className="grid min-w-0 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
               <label className="label">Date</label>
               <input
@@ -581,9 +689,13 @@ export default function Transactions() {
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
               />
             </div>
-          </div>
+          </fieldset>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowForm(false)} className="btn-ghost">
+            <button type="button" disabled={saving} onClick={() => {
+              setShowForm(false)
+              setDraftId(newTransactionId())
+              setForm(prev => ({ ...prev, amount: '', notes: '', from_account_id: '' }))
+            }} className="btn-ghost">
               Cancel
             </button>
             <button type="submit" disabled={saving || !walletsReady} className="btn-primary">
@@ -594,11 +706,12 @@ export default function Transactions() {
       )}
 
       {/* Selection action bar */}
-      {selectMode && txs.length > 0 && (
+      {selectMode && (
         <div className="card flex flex-wrap items-center justify-between gap-3 border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-500/5">
           <div className="flex items-center gap-3">
             <button
               onClick={toggleSelectAll}
+              disabled={!walletsReady || !editable.length || bulkDeleting}
               className="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-200"
             >
               <span className={`w-4 h-4 rounded border flex items-center justify-center ${
@@ -610,28 +723,29 @@ export default function Transactions() {
               </span>
               {allVisibleSelected ? 'Deselect all' : 'Select all'}
             </button>
-            <span className="text-sm text-slate-500">{selectedIds.size} selected</span>
+            <span className="text-sm text-slate-500">{selected.length} selected</span>
           </div>
           <div className="flex items-center gap-2">
             <button onClick={exitSelectMode} className="btn-ghost text-sm">Cancel</button>
             <button
               onClick={handleBulkDelete}
-              disabled={selectedIds.size === 0 || bulkDeleting}
+              disabled={!walletsReady || selected.length === 0 || bulkDeleting}
               className="btn bg-expense text-white hover:bg-expense/90 text-sm disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              {bulkDeleting ? 'Deleting…' : `Delete${selectedIds.size > 0 ? ` (${selectedIds.size})` : ''}`}
+              {bulkDeleting ? 'Deleting…' : `Delete${selected.length > 0 ? ` (${selected.length})` : ''}`}
             </button>
           </div>
+          {editable.length < visibleTxs.length && (
+            <p className="w-full text-xs text-slate-500">Linked entries are managed separately and cannot be selected.</p>
+          )}
         </div>
       )}
 
       <div className="card overflow-hidden p-0">
-        {loading ? (
+        {loading && !txs.length && !transfers.length ? (
           <div className="p-6 text-sm text-slate-500">Loading…</div>
-        ) : error ? (
-          <p role="alert" className="p-4">Could not load transactions. <button className="underline" onClick={load}>Retry</button></p>
-        ) : txs.length === 0 ? (
+        ) : loadError && !visibleTxs.length ? null : !txs.length && !transfers.length ? (
           <div className="p-12 text-center">
             <Receipt className="w-10 h-10 mx-auto text-slate-400 mb-3" />
             <p className="font-medium">No transactions for this month</p>
@@ -654,8 +768,8 @@ export default function Transactions() {
                     {selectMode && <th className="w-10 px-4 py-3"></th>}
                     <th className="text-left px-4 py-3 font-medium">Date</th>
                     <th className="text-left px-4 py-3 font-medium">Category</th>
-                    <th className="text-right px-4 py-3 font-medium">Income</th>
-                    <th className="text-right px-4 py-3 font-medium">Expense</th>
+                    <th className="text-right px-4 py-3 font-medium">Money in</th>
+                    <th className="text-right px-4 py-3 font-medium">Money out</th>
                     <th className="text-left px-4 py-3 font-medium">Notes</th>
                     <th className="px-4 py-3"></th>
                   </tr>
@@ -663,7 +777,7 @@ export default function Transactions() {
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {visibleTxs.map((t) => {
                     if (t.voo) return <VooAllocation key={t.id} entry={t} selectMode={selectMode} userId={user.id} reload={load} disabled={!walletsReady} desktop />
-                    if (editingId === t.id) {
+                    if (!t.owner && editingId === t.id) {
                       return (
                         <tr key={t.id} className="bg-emerald-50/40 dark:bg-emerald-500/5">
                           <td className="px-4 py-2">
@@ -675,21 +789,13 @@ export default function Transactions() {
                             />
                           </td>
                           <td className="px-4 py-2 space-y-1">
-                            {editDraft.category === RECONCILIATION_CATEGORY ? (
-                              <ReadOnlyCategory value={editDraft.category} compact />
-                            ) : (
-                              <CategorySelect
-                                value={editDraft.category}
-                                onChange={(v) => setEditDraft((prev) => ({
-                                  ...prev,
-                                  category: v,
-                                  from_account_id: isIncomeCat(v) ? prev.from_account_id : ''
-                                }))}
-                                compact
-                                incomeList={allIncome}
-                                expenseList={allExpense}
-                              />
-                            )}
+                            <CategorySelect
+                              value={editDraft.category}
+                              onChange={onEditCategory}
+                              compact
+                              incomeList={allIncome}
+                              expenseList={allExpense}
+                            />
                             <WalletPicker
                               wallets={wallets}
                               value={editDraft.account_id}
@@ -763,20 +869,21 @@ export default function Transactions() {
                         </tr>
                       )
                     }
-                    const isSelected = selectedIds.has(t.id)
+                    const selectable = selectMode && !t.owner && walletsReady
+                    const isSelected = !t.owner && selectedIds.has(t.id)
                     return (
                       <tr
                         key={t.id}
-                        className={`hover:bg-slate-50 dark:hover:bg-slate-800/30 ${selectMode ? 'cursor-pointer' : ''} ${isSelected ? 'bg-emerald-50/60 dark:bg-emerald-500/10' : ''}`}
-                        onClick={selectMode ? () => toggleSelect(t.id) : undefined}
+                        className={`hover:bg-slate-50 dark:hover:bg-slate-800/30 ${selectable ? 'cursor-pointer' : ''} ${isSelected ? 'bg-emerald-50/60 dark:bg-emerald-500/10' : ''}`}
+                        onClick={selectable ? () => toggleSelect(t.id) : undefined}
                       >
                         {selectMode && (
                           <td className="px-4 py-3">
-                            <span className={`w-4 h-4 rounded border flex items-center justify-center ${
+                            {selectable && <span className={`w-4 h-4 rounded border flex items-center justify-center ${
                               isSelected ? 'bg-emerald-500 border-emerald-500' : 'border-slate-400 dark:border-slate-600'
                             }`}>
                               {isSelected && <Check className="w-3 h-3 text-white" />}
-                            </span>
+                            </span>}
                           </td>
                         )}
                         <td className="px-4 py-3 whitespace-nowrap">
@@ -785,37 +892,14 @@ export default function Transactions() {
                           })}
                         </td>
                         <td className="px-4 py-3">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className={`pill ${categoryBg(t.category)}`}>
-                              {t.category}
-                            </span>
-                            {walletName(t.account_id) && <WalletChip name={walletName(t.account_id)} />}
-                            {Number(t.income) > 0 && walletName(t.from_account_id) && (
-                              <span className="text-[11px] text-slate-500">from {walletName(t.from_account_id)}</span>
-                            )}
-                          </div>
+                          <ActivityCategory entry={t} byWallet={byWallet} />
                         </td>
-                        <td className="px-4 py-3 text-right text-income font-medium">
-                          {Number(t.income) > 0 ? (
-                            <>
-                              <div>{formatPeso(t.income)}</div>
-                              <ForeignLine t={t} />
-                            </>
-                          ) : '—'}
-                        </td>
-                        <td className="px-4 py-3 text-right text-expense font-medium">
-                          {Number(t.expense) > 0 ? (
-                            <>
-                              <div>{formatPeso(t.expense)}</div>
-                              <ForeignLine t={t} />
-                            </>
-                          ) : '—'}
-                        </td>
+                        <ActivityAmount entry={t} byWallet={byWallet} filter={walletFilter} table />
                         <td className="px-4 py-3 text-slate-500 max-w-[10rem] xl:max-w-xs truncate">
                           {t.notes || '—'}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          {!selectMode && (
+                          {t.owner ? <OwnerLink owner={t.owner} /> : !selectMode && walletsReady && (
                             <>
                               <button
                                 onClick={() => startEdit(t)}
@@ -845,7 +929,7 @@ export default function Transactions() {
             <ul className="lg:hidden divide-y divide-slate-200 dark:divide-slate-800">
               {visibleTxs.map((t) => {
                 if (t.voo) return <VooAllocation key={t.id} entry={t} selectMode={selectMode} userId={user.id} reload={load} disabled={!walletsReady} />
-                if (editingId === t.id) {
+                if (!t.owner && editingId === t.id) {
                   return (
                     <li key={t.id} className="p-4 space-y-3 bg-emerald-50/40 dark:bg-emerald-500/5">
                       <div className="grid grid-cols-2 gap-2">
@@ -897,20 +981,12 @@ export default function Transactions() {
                       )}
                       <div>
                         <label className="label">Category</label>
-                        {editDraft.category === RECONCILIATION_CATEGORY ? (
-                          <ReadOnlyCategory value={editDraft.category} />
-                        ) : (
-                          <CategorySelect
-                            value={editDraft.category}
-                            onChange={(v) => setEditDraft((prev) => ({
-                              ...prev,
-                              category: v,
-                              from_account_id: isIncomeCat(v) ? prev.from_account_id : ''
-                            }))}
-                            incomeList={allIncome}
-                            expenseList={allExpense}
-                          />
-                        )}
+                        <CategorySelect
+                          value={editDraft.category}
+                          onChange={onEditCategory}
+                          incomeList={allIncome}
+                          expenseList={allExpense}
+                        />
                       </div>
                       <div>
                         <label className="label">Notes</label>
@@ -934,15 +1010,15 @@ export default function Transactions() {
                     </li>
                   )
                 }
-                const isIncome = Number(t.income) > 0
-                const isSelected = selectedIds.has(t.id)
+                const selectable = selectMode && !t.owner && walletsReady
+                const isSelected = !t.owner && selectedIds.has(t.id)
                 return (
                   <li
                     key={t.id}
-                    className={`p-4 flex items-start gap-3 ${selectMode ? 'cursor-pointer' : ''} ${isSelected ? 'bg-emerald-50/60 dark:bg-emerald-500/10' : ''}`}
-                    onClick={selectMode ? () => toggleSelect(t.id) : undefined}
+                    className={`p-4 flex items-start gap-3 ${selectable ? 'cursor-pointer' : ''} ${isSelected ? 'bg-emerald-50/60 dark:bg-emerald-500/10' : ''}`}
+                    onClick={selectable ? () => toggleSelect(t.id) : undefined}
                   >
-                    {selectMode && (
+                    {selectable && (
                       <span className={`mt-0.5 w-5 h-5 flex-shrink-0 rounded border flex items-center justify-center ${
                         isSelected ? 'bg-emerald-500 border-emerald-500' : 'border-slate-400 dark:border-slate-600'
                       }`}>
@@ -951,21 +1027,8 @@ export default function Transactions() {
                     )}
                     <div className="flex-1 min-w-0">
                       <div className="flex items-start justify-between gap-2 mb-1">
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <span className={`pill ${categoryBg(t.category)}`}>
-                            {t.category}
-                          </span>
-                          {walletName(t.account_id) && <WalletChip name={walletName(t.account_id)} />}
-                          {Number(t.income) > 0 && walletName(t.from_account_id) && (
-                            <span className="text-[11px] text-slate-500">from {walletName(t.from_account_id)}</span>
-                          )}
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className={`font-semibold text-sm ${isIncome ? 'text-income' : 'text-expense'}`}>
-                            {isIncome ? '+' : '-'}{formatPeso(isIncome ? t.income : t.expense)}
-                          </div>
-                          <ForeignLine t={t} />
-                        </div>
+                        <ActivityCategory entry={t} byWallet={byWallet} />
+                        <ActivityAmount entry={t} byWallet={byWallet} filter={walletFilter} />
                       </div>
                       <div className="flex justify-between items-center text-xs text-slate-500">
                         <span>
@@ -973,7 +1036,7 @@ export default function Transactions() {
                             month: 'short', day: 'numeric', year: 'numeric'
                           })}
                         </span>
-                        {!selectMode && (
+                        {t.owner ? <OwnerLink owner={t.owner} /> : !selectMode && walletsReady && (
                           <div className="flex items-center gap-1 -my-2 -mr-3">
                             <button
                               onClick={() => startEdit(t)}
@@ -1056,7 +1119,13 @@ function ManageCategories({ custom, deleted, addCategory, removeCategory, delete
       tone: 'danger',
     })
     if (!ok) return
-    item.isDefault ? deleteDefault(item.name) : removeCategory(item.name)
+    const result = await (item.isDefault ? deleteDefault(item.name) : removeCategory(item.name))
+    setError(result?.error || '')
+  }
+
+  const handleRestore = async name => {
+    const result = await restoreDefault(name)
+    setError(result.error || '')
   }
 
   return (
@@ -1098,8 +1167,8 @@ function ManageCategories({ custom, deleted, addCategory, removeCategory, delete
       {error && <div className="text-sm text-expense bg-expense/10 px-3 py-2 rounded-lg">{error}</div>}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <CategoryColumn title="Income" items={incomeItems} onRemove={handleRemove} onRestore={restoreDefault} tone="income" />
-        <CategoryColumn title="Expenses" items={expenseItems} onRemove={handleRemove} onRestore={restoreDefault} tone="expense" />
+        <CategoryColumn title="Income" items={incomeItems} onRemove={handleRemove} onRestore={handleRestore} tone="income" />
+        <CategoryColumn title="Expenses" items={expenseItems} onRemove={handleRemove} onRestore={handleRestore} tone="expense" />
       </div>
     </div>
   )
@@ -1169,6 +1238,9 @@ function CategorySelect({ value, onChange, compact, incomeList, expenseList }) {
       value={value}
       onChange={(e) => onChange(e.target.value)}
     >
+      {value && !income.includes(value) && !expense.includes(value) && (
+        <option value={value}>{value} (hidden)</option>
+      )}
       <optgroup label="Income">
         {income.map((c) => <option key={c}>{c}</option>)}
       </optgroup>
@@ -1228,19 +1300,25 @@ function defaultWalletId(active) {
   return active[0]?.id || ''
 }
 
-function moneyFields(wallets, accountId, amount, rateInput) {
+const invalidAmount = {
+  title: 'Check amount and rate',
+  message: 'The amount must be worth at least ₱0.01. Use a positive rate up to 1,000,000 PHP per unit.'
+}
+
+function moneyFields(wallets, accountId, amount, rateInput, unassignedCurrency = 'PHP') {
   const wallet = accountId ? wallets.find((w) => w.id === accountId) : null
   if (accountId && !wallet) return null
-  const currency = wallet?.currency || 'PHP'
-  const rate = currency === 'PHP' ? 1 : Number(rateInput)
-  if (currency !== 'PHP' && !(rate > 0)) return null
+  const currency = wallet?.currency || unassignedCurrency || 'PHP'
+  const rate = currency === 'PHP' ? 1 : storedRate(rateInput)
+  const original = round2(amount)
+  const php = toPhp(original, currency, rate)
+  if (!Number.isFinite(php) || php < 0.01) return null
   return {
     account_id: wallet ? wallet.id : null,
     currency,
-    original_amount: amount,
+    original_amount: original,
     fx_rate: rate,
-    php: toPhp(amount, currency, rate),
-    rate
+    php
   }
 }
 
@@ -1303,7 +1381,7 @@ function WalletPicker({ wallets, value, onChange, allowNone = false, compact = f
 }
 
 function RateField({ currency, rate, amount, onChange, compact = false }) {
-  const php = toPhp(Number(amount) || 0, currency, Number(rate) || 0)
+  const php = toPhp(round2(amount), currency, storedRate(rate))
   return (
     <div className={compact ? 'w-full' : ''}>
       <label className="label">PHP per 1 {currency}</label>
@@ -1322,27 +1400,63 @@ function RateField({ currency, rate, amount, onChange, compact = false }) {
   )
 }
 
-function ReadOnlyCategory({ value, compact = false }) {
+function OwnerLink({ owner }) {
   return (
-    <div className={`input text-slate-500 bg-slate-50 dark:bg-slate-800/60 ${compact ? '!py-1 !text-sm' : ''}`}>
-      {value}
+    <Link to={owner.path} className="inline-flex items-center min-h-9 text-xs text-emerald-700 dark:text-emerald-400 hover:underline">
+      Manage in {owner.label}
+    </Link>
+  )
+}
+
+function ActivityCategory({ entry, byWallet }) {
+  const from = byWallet.get(entry.from_account_id)?.name
+  const to = byWallet.get(entry.account_id)?.name
+  const action = entry.transfer?.plan_action
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 min-w-0 break-words">
+      <span className={`pill max-w-full break-all ${categoryBg(entry.category)}`}>{entry.category}</span>
+      {entry.linkedFee && <span className="text-xs text-slate-500 dark:text-slate-400">Included in wallet movement</span>}
+      {action === 'save' && <span className="text-xs text-savings">Set aside</span>}
+      {action === 'release' && <span className="text-xs text-savings">Released from savings</span>}
+      {entry.from_account_id ? (
+        <span className="text-xs break-all text-slate-500 dark:text-slate-400">{from || 'Unknown'} → {to || 'Unknown'}</span>
+      ) : to && (
+        <span className="pill max-w-full break-all bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 text-[10px]">{to}</span>
+      )}
     </div>
   )
 }
 
-function WalletChip({ name }) {
-  return (
-    <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 text-[10px]">
-      {name}
-    </span>
-  )
-}
-
-function ForeignLine({ t }) {
-  if (!t.currency || t.currency === 'PHP' || t.original_amount == null) return null
-  return (
+function ActivityAmount({ entry, byWallet, filter, table = false }) {
+  const { transfer, from_account_id, account_id, income, expense, currency, original_amount, fx_rate } = entry
+  const showBoth = filter === 'all' && !!from_account_id
+  const isIn = !entry.source && (!!transfer || Number(income) > 0)
+  const incoming = transfer
+    ? formatMoney(transfer.to_amount, byWallet.get(account_id)?.currency)
+    : formatPeso(income)
+  const outgoing = transfer
+    ? formatMoney(transfer.from_amount, byWallet.get(from_account_id)?.currency)
+    : formatPeso(from_account_id ? income : expense)
+  const foreign = !transfer && currency && currency !== 'PHP' && original_amount != null && (
     <div className="text-[11px] font-normal text-slate-500">
-      {formatMoney(t.original_amount, t.currency)} @ {Number(t.fx_rate)}
+      {formatMoney(original_amount, currency)} @ {Number(fx_rate)}
+    </div>
+  )
+  if (table) return (
+    <>
+      <td className="px-4 py-3 text-right text-income font-medium">
+        {isIn ? <>{incoming}{foreign}</> : '—'}
+      </td>
+      <td className="px-4 py-3 text-right text-expense font-medium">
+        {showBoth || !isIn ? <>{outgoing}{!isIn && foreign}</> : '—'}
+      </td>
+    </>
+  )
+  return (
+    <div className="text-right shrink-0 font-semibold text-sm">
+      {(showBoth || !isIn) && <div className="text-expense">-{outgoing}</div>}
+      {isIn && <div className="text-income">+{incoming}</div>}
+      {foreign}
     </div>
   )
 }

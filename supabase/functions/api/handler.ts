@@ -4,26 +4,28 @@
 // client. `db` is a Supabase client created with the SERVICE ROLE key, which
 // bypasses row level security: every query below MUST filter by user_id.
 
+import {
+  dealRate, kindOf, planRows, reportCategory, round2, storedRate, summarize, transferGapPhp,
+  CARRYOVER as CARRYOVER_INCOME_CATEGORIES
+} from '../_shared/ledger.ts'
+import { paycheckFlow, paycheckWallets, isHubTransfer, wiseRate } from '../_shared/paycheck.ts'
+import { budgetEntries, vooMode } from '../_shared/allocations.ts'
+import { fetchAll } from '../_shared/fetchAll.ts'
+
 // Keep in sync with src/lib/constants.js.
 const INCOME_CATEGORIES = ['Salary', 'Freelance']
 const EXPENSE_CATEGORIES = [
   'Food', 'Bills', 'Subscriptions', 'Gym', 'Investments', 'Savings',
   'Emergency Fund', 'Future Wants', 'Misc'
 ]
-const CARRYOVER_INCOME_CATEGORIES = ['Buffer Carryover', 'Cash on Hand']
+
 // Reconciliation is written only by POST /accounts/:id/reconcile, like Loan and carryover.
 const RECONCILIATION_CATEGORY = 'Reconciliation'
 const SYSTEM_CATEGORIES = [...CARRYOVER_INCOME_CATEGORIES, 'Loan', RECONCILIATION_CATEGORY]
 const FX_FEE_CATEGORY = 'Transaction Fee' // expense: conversion fee + rate gap
 const FX_GAIN_CATEGORY = 'FX gain'        // income: conversion came out better than book
 const CATEGORY_KINDS = ['spending', 'savings', 'excluded']
-const DEFAULT_CATEGORY_KINDS: Record<string, string> = {
-  Savings: 'savings',
-  Investments: 'savings',
-  'Emergency Fund': 'savings',
-  'Future Wants': 'savings',
-  Reconciliation: 'excluded'
-}
+
 const FX_RATES_SETTING = 'fx_rates'
 const CATEGORY_KINDS_SETTING = 'category_kinds'
 const MAX_FX_RATE = 1e6
@@ -41,11 +43,13 @@ const MAX_BATCH = 50
 const MAX_NOTES = 200
 
 const ENDPOINTS = [
+  'POST /transactions and POST /transfers accept an optional Idempotency-Key header. Use a unique ID per confirmed action, including batches. Retry with the same ID and JSON to retrieve the saved result. Reusing an ID for a different action returns 409.',
   'GET  /categories                      -> income and expense category names, plus kinds (income categories are "income")',
   'POST /categories   {name, type, kind?} -> add a category; type is "income" or "expense". kind (expense only) is "spending", "savings" or "excluded"',
-  'GET  /transactions ?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD, optional &category= &limit=',
-  'POST /transactions {category, amount, date?, notes?, account?, from_account?, currency?, fx_rate?}  or  {items: [ ...same fields ]} (max 50). amount is in the entry currency. account is a wallet name or id (omitted: active wallet named Maya, else Cash, else none). Money moved from your own wallet (e.g. buffer top-up from MariBank): send `from_account` with the wallet it came from (name or id; `from_account_id` is the same). Income only; the source must be an active wallet of yours, in the same currency as the destination, and not the destination itself. currency defaults to the wallet currency, or PHP if there is no wallet, and must match the wallet. Non-PHP requires fx_rate (PHP per 1 unit); the API never guesses a rate.',
+  'GET  /transactions ?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD, optional &category= &limit= (default 200, max 1000) &offset= (default 0)',
+  'POST /transactions {category, amount, date?, notes?, account?, from_account?, currency?, fx_rate?}  or  {items: [ ...same fields ]} (max 50). amount is in the entry currency. account is a wallet name or id (omitted: Wise USD for external Salary with paycheck_plan, otherwise active wallet named Maya, else Cash, else none). Use POST /transfers for wallet moves, including MariBank top-ups. Only for an explicit income allocation, send `from_account` (name or id; `from_account_id` is the same). Income only; the source must be an active wallet of yours, in the same currency as the destination, and not the destination itself. currency defaults to the wallet currency, or PHP if there is no wallet, and must match the wallet. Non-PHP requires fx_rate (PHP per 1 unit); the API never guesses a rate.',
   'PATCH /transactions/<id>  {amount?, category?, date?, notes?, account?, from_account?, fx_rate?} -> {before, after}; amount is the original amount in the entry currency; only the fields you send change. from_account or from_account_id null clears the source; switching the entry to an expense clears it.',
+  'When paycheck_plan is present, Maya is the main spending wallet (paycheck_plan.maya_php). MariBank is buffer savings (paycheck_plan.buffer_php). Monthly left is across wallets. Log salary and bonus in Wise USD with the supplied rate. Use paycheck_plan.allocations for VOO and left for the monthly remainder. Respect manual amounts. Never log a second expense for dollars retained in Wise. For a VOO purchase use Investments in Wise USD with VOO in the notes. Never create a VOO wallet. Record Investments only on purchase. Use plain transfers for Wise USD to Wise PHP, Wise PHP to MariBank and free MariBank top-ups to Maya or GCash. Count each fee once.',
   'GET  /summary      ?month=YYYY-MM     -> income, carried over, available, expenses, left, per category, plus breakdown, wallets and by_currency',
   'GET  /report       ?month=YYYY-MM     -> every category with its individual entries, plus breakdown, wallets and by_currency',
   'GET  /history                         -> totals for every month on record, each with a breakdown',
@@ -58,13 +62,13 @@ const ENDPOINTS = [
   'PATCH /categories/<name>  {name?, kind?} -> rename a custom category (transactions and budget follow; built-ins cannot be renamed) and/or set kind on any expense category, including built-ins',
   'POST /bills        {name, due_day, amount?, remind_days_before?, notes?, is_active?}  or  {items: [ ... ]} (max 50)',
   'PATCH /bills/<id>  {name?, due_day?, amount? (null clears), remind_days_before?, notes?, is_active?} -> {before, after}',
-  'GET  /accounts     ?all=1 includes inactive wallets -> balance, currency, kind, opening fields, avg_in_rate, php_estimate, and totals',
+  'GET  /accounts     ?all=1 includes inactive wallets. Optional date=YYYY-MM-DD previews balances through a Manila statement date. Use balance as expected for a reconciliation, in the wallet currency.',
   'POST /accounts     {name, currency?, kind?, opening_balance?, opening_date?, opening_rate?} -> create a wallet (currency defaults to PHP, kind to spending, opening_balance to 0, opening_date to today)',
   'PATCH /accounts/<id> {name?, kind?, opening_balance?, opening_date?, opening_rate?, is_active?, sort_order?, currency?} -> {before, after}. currency cannot change once the wallet has entries or transfers. is_active: false deactivates it; wallets are never deleted.',
-  'POST /accounts/<id>/reconcile {actual, fx_rate?, date?} -> one Reconciliation entry for actual minus the balance. fx_rate is required on a foreign wallet. {changed: false} when nothing differs.',
+  'POST /accounts/<id>/reconcile {actual, fx_rate?, date?, expected?} -> check the balance through the statement date (Manila). Send expected to refuse a stale balance (409). A foreign correction needs fx_rate. A match saves a checkpoint with changed: false.',
   'GET  /transfers    ?month=YYYY-MM     -> transfers that month (default: this month) and their gap entries',
-  'POST /transfers    {from, to, from_amount, to_amount?, rate?, fee?, date?, notes?} -> move between wallets. Same currency: to_amount defaults to from_amount minus fee. Returns the transfer and any FX gap entry.',
-  'PATCH /transfers/<id> {from?, to?, from_amount?, to_amount?, rate?, fee?, date?, notes?} -> {before, after}; the gap entry is updated, created, or removed',
+  'POST /transfers    {from, to, from_amount, to_amount?, rate?, fee?, date?, notes?, plan_action?} -> move between wallets. Same currency: to_amount defaults to from_amount minus fee. Optional plan_action: save (PHP spending to savings) or release (PHP savings to spending). Returns the transfer and any FX gap entry.',
+  'PATCH /transfers/<id> {from?, to?, from_amount?, to_amount?, rate?, fee?, date?, notes?, plan_action?} -> {before, after}; plan_action null clears the allocation',
   'GET  /rates                            -> latest remembered PHP-per-unit rate per currency',
   'PUT  /rates/<currency> {rate}          -> set that rate by hand',
   'NOTHING CAN BE DELETED through this API: there is no DELETE endpoint. Edits return before and after so they can be undone by sending the old values back.'
@@ -84,7 +88,6 @@ const json = (body: unknown, status = 200) =>
     headers: { 'Content-Type': 'application/json; charset=utf-8' }
   })
 
-const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100
 const pad = (n: number) => String(n).padStart(2, '0')
 
 function todayISO(): string {
@@ -117,6 +120,7 @@ async function sha256Hex(text: string): Promise<string> {
 }
 
 function unwrap(res: { data: any; error: any }) {
+  if (/^PT4\d\d$/.test(res.error?.code)) throw new ApiError(Number(res.error.code.slice(2)), res.error.message)
   if (res.error) throw new ApiError(500, 'Database error: ' + res.error.message)
   return res.data
 }
@@ -178,8 +182,8 @@ function resolveCategory(cats: Cats, name: unknown) {
 }
 
 function parseAmount(v: unknown, allowZero = false): number {
-  const n = typeof v === 'string' ? Number(v.replace(/,/g, '')) : Number(v)
-  if (!isFinite(n) || n < 0 || (!allowZero && n === 0) || n > 1e11) {
+  const n = typeof v === 'string' ? Number(v.replace(/,/g, '')) : v
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || (!allowZero && round2(n) === 0) || n > 1e11) {
     throw new ApiError(400, `amount must be a ${allowZero ? 'non-negative' : 'positive'} number, got "${v}"`)
   }
   return round2(n)
@@ -200,38 +204,9 @@ function itemsOf(body: any): any[] {
   return items
 }
 
-// --- wallets, rates, kinds (same rules as src/lib/ledger.js; not imported: this file runs on Deno) ---
+// --- wallets, rates, kinds ---
 
 const dayOf = (v: unknown) => String(v ?? '').slice(0, 10)
-
-function kindOf(category: string, kinds: Record<string, string> = {}) {
-  return kinds[category] || DEFAULT_CATEGORY_KINDS[category] || 'spending'
-}
-
-// left is always total income - total expense, the same number as before kinds existed.
-function summarize(rows: any[], kinds: Record<string, string> = {}) {
-  const out = { income: 0, spending: 0, saved: 0, adjustments: 0, left: 0 }
-  for (const r of rows) {
-    const inc = Number(r.income) || 0
-    const exp = Number(r.expense) || 0
-    const kind = kindOf(r.category, kinds)
-    if (kind === 'excluded') { out.adjustments += exp - inc; continue }
-    out.income += inc
-    if (kind === 'savings') out.saved += exp
-    else out.spending += exp
-  }
-  out.left = out.income - out.spending - out.saved - out.adjustments
-  for (const k of Object.keys(out) as (keyof typeof out)[]) out[k] = round2(out[k])
-  return out
-}
-
-function transferGapPhp({ fromAmount, toAmount, fromCur, toCur, bookRate, toRate = 1 }: {
-  fromAmount: number; toAmount: number; fromCur: string; toCur: string; bookRate: number; toRate?: number
-}) {
-  const fromPhp = fromCur === 'PHP' ? Number(fromAmount) : Number(fromAmount) * Number(bookRate)
-  const toPhpVal = toCur === 'PHP' ? Number(toAmount) : Number(toAmount) * Number(toRate)
-  return round2(fromPhp - toPhpVal)
-}
 
 function isValidFx(v: unknown): boolean {
   const n = Number(v)
@@ -246,11 +221,20 @@ function parseFxRate(v: unknown, currency: string): number {
   if (v == null || v === '') {
     throw new ApiError(400, `fx_rate is required for ${currency} entries (PHP per 1 ${currency}); the API never guesses a rate`)
   }
-  const n = typeof v === 'string' ? Number(v.replace(/,/g, '')) : Number(v)
-  if (!Number.isFinite(n) || n <= 0 || n > MAX_FX_RATE) {
+  const n = typeof v === 'string' ? Number(v.replace(/,/g, '')) : v
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0 || n > MAX_FX_RATE) {
     throw new ApiError(400, `fx_rate must be a finite number greater than 0 and at most ${MAX_FX_RATE}, got "${v}"`)
   }
-  return n
+  // Use the same precision for the ledger, saved rate and replay receipt.
+  const rate = storedRate(n)
+  if (!rate) throw new ApiError(400, 'fx_rate must be positive at six decimal places.')
+  return rate
+}
+
+function phpAmount(amount: number, rate: number): number {
+  const php = round2(amount * rate)
+  if (php < 0.01 || php >= 1e12) throw new ApiError(400, 'The converted amount must fit between ₱0.01 and ₱999,999,999,999.99.')
+  return php
 }
 
 function parseKind(v: unknown): string {
@@ -300,9 +284,9 @@ async function fetchRates(db: any, userId: string): Promise<Record<string, { rat
 
 async function saveRate(db: any, userId: string, currency: string, rate: number, date: string) {
   if (currency === 'PHP' || !(Number(rate) > 0)) return
-  const rates = await fetchRates(db, userId)
-  rates[currency] = { rate: Number(rate), date }
-  await writeSettingJson(db, userId, FX_RATES_SETTING, rates)
+  unwrap(await db.rpc('merge_fx_rates', {
+    p_user_id: userId, p_rates: { [currency]: { rate: Number(rate), date } }
+  }))
 }
 
 async function fetchCategoryKinds(db: any, userId: string): Promise<Record<string, string>> {
@@ -330,8 +314,7 @@ async function moveCategoryKind(db: any, userId: string, from: string, to: strin
 }
 
 async function loadUserAccounts(db: any, userId: string) {
-  const rows = unwrap(await db.from('accounts').select('*').eq('user_id', userId)) as any[]
-  return rows || []
+  return fetchAll(() => db.from('accounts').select('*', {count: 'exact'}).eq('user_id', userId))
 }
 
 function accountNameMap(accounts: any[]) {
@@ -430,8 +413,9 @@ function nextFromAccountId(accounts: any[], body: any, destId: string | null, is
 
 // Balance and avg_in_rate from plain tables (do not query account_balances).
 // Only rows dated on or after opening_date count. avg_in_rate is null when the denominator is 0.
-function walletFigures(account: any, txs: any[], transfers: any[]) {
+function walletFigures(account: any, txs: any[], transfers: any[], today: string) {
   const start = dayOf(account.opening_date)
+  if (start > today) return { balance: 0, avg_in_rate: null }
   const opening = Number(account.opening_balance) || 0
   let balance = opening
   for (const t of txs) {
@@ -486,29 +470,44 @@ function publicAccount(account: any, figs: { balance: number; avg_in_rate: numbe
     opening_rate: account.opening_rate == null || account.opening_rate === '' ? null : Number(account.opening_rate),
     opening_date: dayOf(account.opening_date),
     balance: figs.balance,
+    last_checked_date: account.last_checked_date ?? null,
     avg_in_rate: figs.avg_in_rate == null ? null : figs.avg_in_rate,
     php_estimate: php
   }
 }
 
-async function walletSnapshot(db: any, userId: string, includeInactive: boolean) {
-  const [accounts, txs, transfers, rates] = await Promise.all([
+async function ledgerRows(db: any, userId: string, table: 'transactions' | 'transfers', start?: string, end?: string) {
+  return fetchAll(() => {
+    let q = db.from(table).select('*', { count: 'exact' }).eq('user_id', userId)
+    if (start) q = q.gte('date', start)
+    if (end) q = q.lt('date', end)
+    return q.order('date', { ascending: false })
+  })
+}
+
+async function walletSnapshot(db: any, userId: string, includeInactive: boolean, cutoff = todayISO()) {
+  const [accounts, txs, transfers, rates, checks] = await Promise.all([
     loadUserAccounts(db, userId),
-    db.from('transactions').select('*').eq('user_id', userId).then(unwrap) as Promise<any[]>,
-    db.from('transfers').select('*').eq('user_id', userId).then(unwrap) as Promise<any[]>,
-    fetchRates(db, userId)
+    ledgerRows(db, userId, 'transactions'),
+    ledgerRows(db, userId, 'transfers'),
+    fetchRates(db, userId),
+    fetchAll(() => db.from('wallet_checks').select('id,account_id,statement_date', { count: 'exact' }).eq('user_id', userId))
   ])
-  const txRows = txs || []
-  const trRows = transfers || []
+  const txRows = txs.filter(row => dayOf(row.date) <= cutoff)
+  const trRows = transfers.filter(row => dayOf(row.date) <= cutoff)
+  const latest = new Map<string, string>()
+  for (const c of checks) {
+    if (c.statement_date <= cutoff && (latest.get(c.account_id) || '') < c.statement_date) latest.set(c.account_id, c.statement_date)
+  }
   let estimate = false
   const wallets = accounts
     .filter((a) => includeInactive || a.is_active)
     .sort((a, b) => (Number(a.sort_order) - Number(b.sort_order)) || String(a.name).localeCompare(String(b.name)))
     .map((a) => {
-      const figs = walletFigures(a, txRows, trRows)
+      const figs = walletFigures(a, txRows, trRows, cutoff)
       const est = phpEstimateOf({ ...a, balance: figs.balance }, figs.avg_in_rate, rates)
       if (est.estimate && est.php != null) estimate = true
-      return publicAccount(a, figs, est.php)
+      return publicAccount({ ...a, last_checked_date: latest.get(a.id) }, figs, est.php)
     })
   let total = 0
   let savings = 0
@@ -521,8 +520,8 @@ async function walletSnapshot(db: any, userId: string, includeInactive: boolean)
     wallets,
     totals: { php_total: round2(total), savings_php_total: round2(savings), is_estimate: estimate },
     accounts,
-    txs: txRows,
-    transfers: trRows,
+    txs,
+    transfers,
     rates
   }
 }
@@ -548,32 +547,16 @@ function byCurrency(txs: any[]) {
   return out
 }
 
-async function ensureCustomCategory(db: any, userId: string, name: string, type: 'income' | 'expense') {
-  const cats = await loadCategories(db, userId)
-  const list = type === 'income' ? cats.income : cats.expense
-  if (list.some((c) => c.toLowerCase() === name.toLowerCase())) return
-  const next = [...cats.custom, { name, type }]
-  unwrap(await db.from('settings').upsert(
-    { key: 'custom_categories', value: JSON.stringify(next), user_id: userId },
-    { onConflict: 'user_id,key' }
-  ))
-}
-
-async function monthTransactions(db: any, userId: string, start: string, end: string) {
-  return unwrap(
-    await db.from('transactions').select('*').eq('user_id', userId)
-      .gte('date', start).lt('date', end)
-      .order('date', { ascending: false })
-  ) as any[]
-}
-
 // `amount` stays the PHP figure (income or expense), as every older client reads it.
 // original_amount is the figure in `currency`; amount_php repeats the PHP figure.
 const publicTx = (t: any, names: Record<string, string> = {}) => {
   const php = round2((Number(t.income) || 0) > 0 ? t.income : t.expense)
   const currency = t.currency || 'PHP'
   return {
-    id: t.id,
+    id: t.id ?? null,
+    ...(t.voo ? { allocation: 'VOO', plan_action: 'save', budget_only: true } : {}),
+    ...(t.voo_covered_usd ? { voo_covered_usd: t.voo_covered_usd, budget_only: true } : {}),
+    ...(t.transfer_id ? {transfer_id: t.transfer_id, plan_action: t.plan_action} : {}),
     date: t.date,
     category: t.category,
     type: (Number(t.income) || 0) > 0 ? 'income' : 'expense',
@@ -589,37 +572,19 @@ const publicTx = (t: any, names: Record<string, string> = {}) => {
   }
 }
 
-// Same rule as isSavingsAdjustment in src/lib/ledger.js. This file is not
-// imported from there (it runs on Deno). An empty set skips nothing.
-function isSavingsAdjustment(tx: any, savingsIds: Set<string>): boolean {
-  if (!savingsIds || typeof savingsIds.has !== 'function' || savingsIds.size === 0) return false
-  if (String(tx?.category ?? '').trim().toLowerCase() !== RECONCILIATION_CATEGORY.toLowerCase()) return false
-  const id = tx?.account_id
-  if (id == null || id === '') return false
-  return savingsIds.has(id)
-}
-
-function savingsWalletIds(wallets: any[]): Set<string> {
-  const ids = new Set<string>()
-  for (const w of wallets || []) {
-    if (w && w.kind === 'savings' && w.id) ids.add(w.id)
-  }
-  return ids
-}
-
 // Same math as the Dashboard's summary cards.
 function totalsOf(txs: any[]) {
   let income = 0
   let expense = 0
   let carried = 0
-  const byCat: Record<string, { income: number; expense: number; entries: any[] }> = {}
+  const byCat: Record<string, { income: number; expense: number; entries: any[] }> = Object.create(null)
   for (const t of txs) {
     const inc = Number(t.income) || 0
     const exp = Number(t.expense) || 0
     income += inc
     expense += exp
     if (inc > 0 && CARRYOVER_INCOME_CATEGORIES.includes(t.category)) carried += inc
-    const cat = t.category || 'Misc'
+    const cat = reportCategory(t)
     byCat[cat] ??= { income: 0, expense: 0, entries: [] }
     byCat[cat].income += inc
     byCat[cat].expense += exp
@@ -703,7 +668,11 @@ async function getTransactions(db: any, userId: string, q: URLSearchParams) {
   } else {
     ({ start, end } = monthBounds(q.get('month')))
   }
-  const limit = Math.min(1000, Math.max(1, Number(q.get('limit')) || 200))
+  const limit = Math.min(1000, Math.max(1, Math.trunc(Number(q.get('limit')) || 200)))
+  const offset = Number(q.get('offset') || 0)
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(offset + limit)) {
+    throw new ApiError(400, 'offset must be a non-negative integer.')
+  }
   let query = db.from('transactions').select('*').eq('user_id', userId).gte('date', start).lt('date', end)
   const category = q.get('category')
   if (category) {
@@ -712,15 +681,56 @@ async function getTransactions(db: any, userId: string, q: URLSearchParams) {
     const real = all.find((c) => c.toLowerCase() === category.trim().toLowerCase()) || category
     query = query.eq('category', real)
   }
-  const rows = unwrap(await query.order('date', { ascending: false }).limit(limit)) as any[]
+  const rows = unwrap(await query.order('date', { ascending: false })
+    .order('created_at', { ascending: false }).order('id').range(offset, offset + limit - 1)) as any[]
   const names = await accountNames(db, userId)
   return { count: rows.length, transactions: rows.map((t) => publicTx(t, names)) }
 }
 
-async function postTransactions(db: any, userId: string, keyName: string, body: any) {
+type RequestId = { key: string; hash: string } | null
+type RateUpdates = Record<string, { rate: number; date: string }>
+
+// Hash the original request before resolving today's date, rates, categories
+// or default wallet. Those may have changed by the time a bot retries.
+async function postMoney(req: Request, db: any, userId: string, keyName: string, route: string) {
+  const body = await readBody(req)
+  const key = req.headers.get('Idempotency-Key')
+  let requestId: RequestId = null
+  if (key != null) {
+    if (!/^[!-~]{1,128}$/.test(key)) throw new ApiError(400, 'Idempotency-Key must be 1 to 128 printable non-space ASCII characters.')
+    const canonical = JSON.stringify(body, (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]))
+        : value)
+    const hash = await sha256Hex(route + '\n' + canonical)
+    const prior = unwrap(await db.from('api_write_receipts').select('request_hash,result')
+      .eq('user_id', userId).eq('request_id', key).maybeSingle())
+    if (prior) {
+      if (prior.request_hash !== hash) throw new ApiError(409, 'Idempotency-Key was already used for a different request.')
+      return prior.result
+    }
+    requestId = { key, hash }
+  }
+  return route === '/transactions'
+    ? postTransactions(db, userId, keyName, body, requestId)
+    : saveTransfer(db, userId, keyName, body, requestId)
+}
+
+async function commitEntries(db: any, userId: string, requestId: RequestId,
+  entries: any[], rates: RateUpdates, result: unknown, transfer: any = null, previous: any = null) {
+  // The database repeats the receipt check under the unique key to serialize
+  // concurrent retries. A failed FX or gap write rolls back the entire action.
+  return unwrap(await db.rpc('api_post_entries', {
+    p_user_id: userId, p_key: requestId?.key ?? null, p_hash: requestId?.hash ?? null,
+    p_entries: entries, p_transfer: transfer, p_rates: rates, p_result: result, p_previous: previous
+  }))
+}
+
+async function postTransactions(db: any, userId: string, keyName: string, body: any, requestId: RequestId) {
   const items = itemsOf(body)
   const cats = await loadCategories(db, userId)
   const accounts = await loadUserAccounts(db, userId)
+  const roles = paycheckWallets(accounts)
   // Case-insensitive. Active Maya wins, then active Cash, then no wallet (legacy).
   const defaultWallet = accounts.find((a) => a.is_active && String(a.name).toLowerCase() === 'maya')
     || accounts.find((a) => a.is_active && String(a.name).toLowerCase() === 'cash')
@@ -734,9 +744,9 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
       const amount = parseAmount(item.amount)
       const date = item.date ?? today
       if (!isValidDate(date)) throw new ApiError(400, `date must look like YYYY-MM-DD, got "${item.date}"`)
-      // Blank account uses the active wallet named Maya, else Cash, else no wallet (legacy).
+      const salary = roles && cat.name === 'Salary' && !item.from_account && !item.from_account_id
       const wallet = item.account == null || item.account === ''
-        ? defaultWallet
+        ? (salary ? roles.usd : defaultWallet)
         : requireActiveWallet(accounts, item.account)
       let currency: string
       if (item.currency != null && item.currency !== '') {
@@ -747,11 +757,14 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
       } else {
         currency = wallet ? wallet.currency : 'PHP'
       }
+      const fromAccountId = nextFromAccountId(accounts, item, wallet?.id ?? null, cat.isIncome, null)
+      assertOnOrAfterOpening(date, accounts.filter(a => a.id === wallet?.id || a.id === fromAccountId))
       const fx = parseFxRate(item.fx_rate, currency)
-      const php = round2(amount * fx)
+      const php = phpAmount(amount, fx)
       const notes = String(item.notes ?? '').trim().slice(0, MAX_NOTES)
       const tag = `(via ${keyName})`
       return {
+        id: crypto.randomUUID(),
         date,
         category: cat.name,
         income: cat.isIncome ? php : 0,
@@ -759,7 +772,7 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
         notes: notes ? `${notes} ${tag}` : tag,
         user_id: userId,
         account_id: wallet ? wallet.id : null,
-        from_account_id: nextFromAccountId(accounts, item, wallet ? wallet.id : null, cat.isIncome, null),
+        from_account_id: fromAccountId,
         currency,
         original_amount: amount,
         fx_rate: fx
@@ -769,12 +782,15 @@ async function postTransactions(db: any, userId: string, keyName: string, body: 
       throw e
     }
   })
-  const saved = unwrap(await db.from('transactions').insert(rows).select()) as any[]
-  for (const row of saved) {
-    if (row.currency && row.currency !== 'PHP') await saveRate(db, userId, row.currency, Number(row.fx_rate), dayOf(row.date))
+  const rates: RateUpdates = {}
+  for (const row of rows) {
+    if (row.currency !== 'PHP' && (rates[row.currency]?.date ?? '') <= row.date) {
+      rates[row.currency] = { rate: row.fx_rate, date: row.date }
+    }
   }
   const names = accountNameMap(accounts)
-  return { saved: saved.length, transactions: saved.map((t) => publicTx(t, names)) }
+  return commitEntries(db, userId, requestId, rows, rates,
+    { saved: rows.length, transactions: rows.map((t) => publicTx(t, names)) })
 }
 
 const TX_EDIT_FIELDS = ['amount', 'category', 'date', 'notes', 'account', 'from_account', 'from_account_id', 'fx_rate']
@@ -793,15 +809,23 @@ async function patchTransaction(db: any, userId: string, keyName: string, id: st
   }
   const before = unwrap(await db.from('transactions').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
   if (!before) throw new ApiError(404, `No transaction with id ${id}.`)
-  if (SYSTEM_CATEGORIES.includes(before.category)) {
+  if (SYSTEM_CATEGORIES.some(c => c.toLowerCase() === before.category.trim().toLowerCase())) {
     throw new ApiError(409, `This is a "${before.category}" entry, managed by the app (loans / carryover), so it cannot be edited here.` +
       (before.category === LOAN_CATEGORY ? ' Use PATCH /loans/<id> instead.' : ''))
   }
+  const [transfers, lent, repaid] = await Promise.all([
+    db.from('transfers').select('id').eq('user_id', userId).eq('fee_tx_id', id).limit(1).then(unwrap),
+    db.from('loans').select('id').eq('user_id', userId).eq('lend_tx_id', id).limit(1).then(unwrap),
+    db.from('loans').select('id').eq('user_id', userId).eq('repay_tx_id', id).limit(1).then(unwrap)
+  ])
+  if (lent.length || repaid.length) throw new ApiError(409, 'Edit this entry through its linked loan.')
+  if (transfers.length) throw new ApiError(409, 'Edit this fee or gain through its linked transfer.')
 
   const cats = await loadCategories(db, userId)
   const accounts = await loadUserAccounts(db, userId)
   const names = accountNameMap(accounts)
-  const category = body.category !== undefined ? resolveCategory(cats, body.category) : null
+  const category = body.category !== undefined && String(body.category).trim().toLowerCase() !== before.category.toLowerCase()
+    ? resolveCategory(cats, body.category) : null
   const isIncome = category ? category.isIncome : Number(before.income) > 0
   if (body.date !== undefined && !isValidDate(body.date)) {
     throw new ApiError(400, `date must look like YYYY-MM-DD, got "${body.date}"`)
@@ -820,6 +844,9 @@ async function patchTransaction(db: any, userId: string, keyName: string, id: st
     }
   }
   const fromAccountId = nextFromAccountId(accounts, body, accountId, isIncome, before.from_account_id ?? null)
+  if (body.date !== undefined || accountId !== before.account_id || fromAccountId !== (before.from_account_id ?? null)) {
+    assertOnOrAfterOpening(body.date ?? before.date, accounts.filter(a => a.id === accountId || a.id === fromAccountId))
+  }
   const sameCurrency = (before.currency || 'PHP') === currency
   let fx: number
   if (currency === 'PHP') {
@@ -834,7 +861,8 @@ async function patchTransaction(db: any, userId: string, keyName: string, id: st
   const original = body.amount !== undefined
     ? parseAmount(body.amount)
     : originalOf(before)
-  const php = round2(original * fx)
+  const reprice = body.amount !== undefined || body.fx_rate !== undefined || !sameCurrency
+  const php = reprice ? phpAmount(original, fx) : round2(Number(before.income) || Number(before.expense))
 
   // Mark the row as edited by this key, once: an earlier edit tag is replaced.
   const base = body.notes !== undefined ? String(body.notes ?? '') : String(before.notes ?? '')
@@ -853,10 +881,10 @@ async function patchTransaction(db: any, userId: string, keyName: string, id: st
     original_amount: original,
     fx_rate: fx
   }
-  unwrap(await db.from('transactions').update(update).eq('id', id).eq('user_id', userId))
-  if (currency !== 'PHP') await saveRate(db, userId, currency, fx, dayOf(update.date))
-  const after = unwrap(await db.from('transactions').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
-  return { before: publicTx(before, names), after: publicTx(after, names) }
+  const after = { ...before, ...update }
+  const rates = reprice && currency !== 'PHP' ? { [currency]: { rate: fx, date: dayOf(update.date) } } : {}
+  return commitEntries(db, userId, null, [after], rates,
+    { before: publicTx(before, names), after: publicTx(after, names) }, null, before)
 }
 
 // Rename a custom category and/or set its kind. Transactions and budget rows
@@ -876,9 +904,8 @@ async function patchCategory(db: any, userId: string, oldName: string, body: any
   const current = cats.custom.find((c) => String(c.name).toLowerCase() === wanted)
   const builtin = [...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES, ...SYSTEM_CATEGORIES].find((c) => c.toLowerCase() === wanted)
   const expenseName = cats.expense.find((c) => c.toLowerCase() === wanted)
-  if (!current && !builtin && !expenseName) throw new ApiError(404, `No custom category named "${oldName}".`)
-
   const canonical = current?.name || builtin || expenseName
+  if (!canonical) throw new ApiError(404, `No custom category named "${oldName}".`)
   const isIncome = (current?.type === 'income')
     || INCOME_CATEGORIES.some((c) => c.toLowerCase() === wanted)
     || CARRYOVER_INCOME_CATEGORIES.some((c) => c.toLowerCase() === wanted)
@@ -944,109 +971,108 @@ async function patchCategory(db: any, userId: string, oldName: string, body: any
   }
 }
 
-async function periodExtras(db: any, userId: string, txs: any[]) {
-  const [kinds, names, snap] = await Promise.all([
-    fetchCategoryKinds(db, userId),
-    accountNames(db, userId),
-    walletSnapshot(db, userId, false)
-  ])
-  return {
-    breakdown: summarize(txs, kinds),
-    wallets: snap.wallets,
-    by_currency: byCurrency(txs),
-    names
+// Calculate across the full ledger before slicing by month. A later conversion
+// can change the amount retained, and a purchase may use a prior month's reserve.
+async function reportingPlan(db: any, userId: string, accounts: any[], txs: any[], transfers: any[], today: string) {
+  const prefs: Record<string,string> = Object.create(null)
+  if (paycheckWallets(accounts)) {
+    const settings = await fetchAll(() => db.from('settings').select('id,key,value', { count: 'exact' })
+      .eq('user_id', userId).like('key', 'voo:%'))
+    for (const {key, value} of settings) prefs[key] = value
   }
+  const paydays: Record<string, any>[] = []
+  const entries = budgetEntries(txs, transfers, accounts, today, prefs, paydays)
+  return { rows: planRows(entries, accounts, transfers), paydays, mode: vooMode(prefs, today) }
 }
 
-async function getSummary(db: any, userId: string, q: URLSearchParams) {
+async function period(db: any, userId: string, q: URLSearchParams, report = false) {
   const { month, start, end } = monthBounds(q.get('month'))
-  const txs = await monthTransactions(db, userId, start, end)
-  const extra = await periodExtras(db, userId, txs)
-  // Wallets are already loaded for the summary. Savings reconciliations correct
-  // interest or drift; they are not income or spending, so they stay out of
-  // available / left. Spending-wallet and no-wallet reconciliations still count.
-  const savingsIds = savingsWalletIds(extra.wallets)
-  const counted = txs.filter((t) => !isSavingsAdjustment(t, savingsIds))
-  const t = totalsOf(counted)
-  const breakdown = counted.length === txs.length
-    ? extra.breakdown
-    : summarize(counted, await fetchCategoryKinds(db, userId))
-  const regular = t.income - t.carried
-  return {
+  const today = todayISO()
+  const [kinds, snap, prefs] = await Promise.all([
+    fetchCategoryKinds(db, userId), walletSnapshot(db, userId, false, today), readSettingJson(db, userId, 'paycheck_plan')
+  ])
+  const plan = paycheckFlow(snap.wallets, snap.txs, today, prefs)
+  const within = (t: any) => dayOf(t.date) >= start && dayOf(t.date) < end
+  const {rows: allRows, paydays, mode} = await reportingPlan(db, userId, snap.accounts, snap.txs, snap.transfers, today)
+  const rows = allRows.filter(within)
+  const t = totalsOf(rows)
+  const names = accountNameMap(snap.accounts)
+  const common = {
     month,
-    income: round2(regular),
+    ...(plan ? { paycheck_plan: {
+      ...plan, voo_mode: mode, voo_per_paycheck_usd: mode === 'manual' ? null : plan.voo_per_paycheck_usd,
+      allocations: paydays.filter(within).map(p => ({
+        date: p.date, automatic: p.automatic, usd: p.original_amount, php: p.expense, fx_rate: p.fx_rate
+      }))
+    } } : {}),
+    left: round2(t.income - t.expense),
+    breakdown: summarize(rows, kinds),
+    wallets: snap.wallets,
+    by_currency: byCurrency(planRows(snap.txs.filter(within), snap.accounts, snap.transfers.filter(within)))
+  }
+  if (report) return {
+    ...common,
+    total_income: round2(t.income),
+    total_expenses: round2(t.expense),
+    income: categoryRows(t.byCat, 'income', true, names),
+    expenses: categoryRows(t.byCat, 'expense', true, names)
+  }
+  return {
+    ...common,
+    income: round2(t.income - t.carried),
     carried_over: round2(t.carried),
     available: round2(t.income),
     expenses: round2(t.expense),
-    left: round2(t.income - t.expense),
-    income_by_category: categoryRows(t.byCat, 'income', false, extra.names),
-    expenses_by_category: categoryRows(t.byCat, 'expense', false, extra.names),
-    breakdown,
-    wallets: extra.wallets,
-    by_currency: extra.by_currency
-  }
-}
-
-async function getReport(db: any, userId: string, q: URLSearchParams) {
-  const { month, start, end } = monthBounds(q.get('month'))
-  const txs = await monthTransactions(db, userId, start, end)
-  const t = totalsOf(txs)
-  const extra = await periodExtras(db, userId, txs)
-  return {
-    month,
-    total_income: round2(t.income),
-    total_expenses: round2(t.expense),
-    left: round2(t.income - t.expense),
-    income: categoryRows(t.byCat, 'income', true, extra.names),
-    expenses: categoryRows(t.byCat, 'expense', true, extra.names),
-    breakdown: extra.breakdown,
-    wallets: extra.wallets,
-    by_currency: extra.by_currency
+    income_by_category: categoryRows(t.byCat, 'income', false, names),
+    expenses_by_category: categoryRows(t.byCat, 'expense', false, names)
   }
 }
 
 async function getHistory(db: any, userId: string) {
-  const rows = unwrap(
-    await db.from('transactions').select('date, category, income, expense').eq('user_id', userId)
-      .order('date', { ascending: false })
-  ) as any[]
-  const months = new Map<string, { income: number; expense: number; carried: number }>()
+  const [txs, transfers, accounts, kinds] = await Promise.all([
+    ledgerRows(db, userId, 'transactions'), ledgerRows(db, userId, 'transfers'),
+    loadUserAccounts(db, userId), fetchCategoryKinds(db, userId)
+  ])
   const grouped = new Map<string, any[]>()
-  for (const r of rows) {
-    const key = String(r.date).slice(0, 7)
-    if (!months.has(key)) months.set(key, { income: 0, expense: 0, carried: 0 })
-    if (!grouped.has(key)) grouped.set(key, [])
-    grouped.get(key)!.push(r)
-    const m = months.get(key)!
-    const inc = Number(r.income) || 0
-    m.income += inc
-    m.expense += Number(r.expense) || 0
-    if (inc > 0 && CARRYOVER_INCOME_CATEGORIES.includes(r.category)) m.carried += inc
+  // Wallet activity also appears in History in months with a zero plan total.
+  for (const list of [txs, transfers]) {
+    for (const row of list) {
+      const month = dayOf(row.date).slice(0, 7)
+      if (!grouped.has(month)) grouped.set(month, [])
+    }
   }
-  const kinds = await fetchCategoryKinds(db, userId)
+  const { rows } = await reportingPlan(db, userId, accounts, txs, transfers, todayISO())
+  for (const row of rows) {
+    const key = dayOf(row.date).slice(0, 7)
+    grouped.get(key)!.push(row)
+  }
   return {
-    months: [...months.entries()]
-      .sort((a, b) => (a[0] < b[0] ? 1 : -1))
-      .map(([month, m]) => ({
+    months: [...grouped.entries()].sort(([a],[b]) => b.localeCompare(a)).map(([month, rows]) => {
+      const t = totalsOf(rows)
+      return {
         month,
-        income: round2(m.income - m.carried),
-        carried_over: round2(m.carried),
-        available: round2(m.income),
-        expenses: round2(m.expense),
-        left: round2(m.income - m.expense),
-        breakdown: summarize(grouped.get(month) || [], kinds)
-      }))
+        income: round2(t.income - t.carried),
+        carried_over: round2(t.carried),
+        available: round2(t.income),
+        expenses: round2(t.expense),
+        left: round2(t.income - t.expense),
+        breakdown: summarize(rows, kinds)
+      }
+    })
   }
 }
 
 async function getBudget(db: any, userId: string, q: URLSearchParams) {
   const { month, start, end } = monthBounds(q.get('month'))
-  const [cats, budgets, txs] = await Promise.all([
+  const [cats, budgets, txs, transfers, accounts] = await Promise.all([
     loadCategories(db, userId),
-    db.from('budget').select('category, amount').eq('user_id', userId).then(unwrap),
-    monthTransactions(db, userId, start, end)
+    fetchAll(() => db.from('budget').select('id,category,amount', { count: 'exact' }).eq('user_id', userId)),
+    ledgerRows(db, userId, 'transactions'),
+    ledgerRows(db, userId, 'transfers'),
+    loadUserAccounts(db, userId)
   ])
-  const t = totalsOf(txs)
+  const { rows } = await reportingPlan(db, userId, accounts, txs, transfers, todayISO())
+  const t = totalsOf(rows.filter(row => row.date >= start && row.date < end && !row.from_account_id && row.plan_action !== 'release'))
   const row = (category: string, kind: 'income' | 'expense') => {
     const budgeted = round2(Number((budgets as any[]).find((b) => b.category === category)?.amount) || 0)
     const actual = round2(t.byCat[category]?.[kind] || 0)
@@ -1089,7 +1115,7 @@ function publicBill(b: any) {
 }
 
 async function getBills(db: any, userId: string) {
-  const rows = unwrap(await db.from('bills').select('*').eq('user_id', userId).order('due_day', { ascending: true })) as any[]
+  const rows = await fetchAll(() => db.from('bills').select('*', { count:'exact' }).eq('user_id', userId).order('due_day'))
   return { bills: rows.map(publicBill) }
 }
 
@@ -1196,7 +1222,7 @@ const publicLoan = (l: any, names: Record<string, string> = {}) => ({
 })
 
 async function getLoans(db: any, userId: string) {
-  const rows = unwrap(await db.from('loans').select('*').eq('user_id', userId).order('date_lent', { ascending: false })) as any[]
+  const rows = await fetchAll(() => db.from('loans').select('*', { count:'exact' }).eq('user_id', userId).order('date_lent', { ascending:false }))
   const names = await accountNames(db, userId)
   const loans = rows.map((l) => publicLoan(l, names))
   return {
@@ -1396,18 +1422,16 @@ async function patchLoan(db: any, userId: string, keyName: string, id: string, b
     throw new ApiError(409, 'This loan is already settled. Send is_settled: false first (or in the same request) to change it.')
   }
 
-  // 1. Undo a settlement.
-  if (body.is_settled === false && loan.is_settled) {
-    if (loan.repay_tx_id) {
-      unwrap(await db.from('transactions').delete().eq('id', loan.repay_tx_id).eq('user_id', userId))
-    }
-    unwrap(await db.from('loans').update({ is_settled: false, settled_at: null, repay_tx_id: null })
-      .eq('id', id).eq('user_id', userId))
-    loan = await load()
-  }
+  // Lock and re-read the loan in Postgres before creating or removing money.
+  const transition = async (paid: boolean) => unwrap(await db.rpc('set_loan_settlement', {
+    p_user_id: userId, p_loan_id: id, p_settled: paid, p_date: paid ? settledAt : null,
+    p_account_id: repayId, p_key_name: keyName
+  }))
+  if (body.is_settled === false) loan = await transition(false)
 
-  // 2. Edit fields, keeping the linked Loan expense in step.
-  const walletTouched = body.account !== undefined || body.repay_account !== undefined
+  // A repeated settlement must not move the original repayment between wallets.
+  const editRepayment = body.repay_account !== undefined && body.is_settled !== true
+  const walletTouched = body.account !== undefined || editRepayment
   if (edits.length || walletTouched) {
     if (loan.deduct && loan.lend_tx_id && (edits.length || body.account !== undefined)) {
       const txUpdate: Record<string, unknown> = {
@@ -1426,10 +1450,10 @@ async function patchLoan(db: any, userId: string, keyName: string, id: string, b
     const loanUpdate: Record<string, unknown> = {}
     if (edits.length) Object.assign(loanUpdate, next)
     if (body.account !== undefined) loanUpdate.account_id = accountId
-    if (body.repay_account !== undefined) loanUpdate.repay_account_id = repayId
+    if (editRepayment) loanUpdate.repay_account_id = repayId
     unwrap(await db.from('loans').update(loanUpdate).eq('id', id).eq('user_id', userId))
     loan = await load()
-    if (body.repay_account !== undefined && loan.repay_tx_id) {
+    if (editRepayment && loan.repay_tx_id) {
       unwrap(await db.from('transactions').update({
         account_id: repayId,
         currency: 'PHP',
@@ -1439,34 +1463,7 @@ async function patchLoan(db: any, userId: string, keyName: string, id: string, b
     }
   }
 
-  // 3. Mark paid.
-  if (body.is_settled === true && !loan.is_settled) {
-    let repayTxId = null
-    if (loan.deduct) {
-      const tx = unwrap(
-        await db.from('transactions').insert({
-          date: settledAt,
-          category: LOAN_CATEGORY,
-          income: round2(loan.amount),
-          expense: 0,
-          notes: tagged(`Repaid by ${loan.borrower}`, keyName),
-          user_id: userId,
-          account_id: loan.repay_account_id ?? null,
-          currency: 'PHP',
-          original_amount: round2(loan.amount),
-          fx_rate: 1
-        }).select('id').single()
-      )
-      repayTxId = tx.id
-    }
-    const res = await db.from('loans').update({ is_settled: true, settled_at: settledAt, repay_tx_id: repayTxId })
-      .eq('id', id).eq('user_id', userId)
-    if (res.error) {
-      if (repayTxId) await db.from('transactions').delete().eq('id', repayTxId).eq('user_id', userId)
-      unwrap(res)
-    }
-    loan = await load()
-  }
+  if (body.is_settled === true) loan = await transition(true)
 
   return { loan: publicLoan(loan, accountNameMap(accounts)) }
 }
@@ -1475,7 +1472,16 @@ async function patchLoan(db: any, userId: string, keyName: string, id: string, b
 
 const ACCOUNT_FIELDS = ['name', 'currency', 'kind', 'opening_balance', 'opening_date', 'opening_rate']
 const ACCOUNT_PATCH_FIELDS = [...ACCOUNT_FIELDS, 'is_active', 'sort_order']
-const TRANSFER_FIELDS = ['from', 'to', 'from_amount', 'to_amount', 'rate', 'fee', 'date', 'notes']
+const TRANSFER_FIELDS = ['from', 'to', 'from_amount', 'to_amount', 'rate', 'fee', 'date', 'notes', 'plan_action']
+
+function planAction(action: unknown, from: any, to: any) {
+  if (action == null) return null
+  if (from.currency === 'PHP' && to.currency === 'PHP') {
+    if (action === 'save' && from.kind === 'spending' && to.kind === 'savings') return action
+    if (action === 'release' && from.kind === 'savings' && to.kind === 'spending') return action
+  }
+  throw new ApiError(400, 'Use save from spending to savings, release from savings to spending (both PHP), or null to clear plan_action.')
+}
 
 function parseAccountName(v: unknown): string {
   const s = String(v ?? '').trim()
@@ -1497,7 +1503,7 @@ function knownFields(body: any, allowed: string[]) {
 // PHP is always valued at 1. A foreign wallet uses its average in-rate, then the
 // latest remembered rate, then its opening rate. Otherwise the caller must supply one.
 function foreignBookRate(wallet: any, avg: number | null, rates: Record<string, { rate?: number }>): number | null {
-  if (avg != null && Number.isFinite(avg) && avg !== 0) return avg
+  if (avg != null && Number.isFinite(avg) && avg > 0) return avg
   const latest = rates[wallet.currency]?.rate
   if (latest != null && Number(latest) > 0) return Number(latest)
   if (wallet.opening_rate != null && wallet.opening_rate !== '' && Number(wallet.opening_rate) > 0) return Number(wallet.opening_rate)
@@ -1513,12 +1519,15 @@ function bookRateFor(wallet: any, avg: number | null, rates: Record<string, { ra
   return rate
 }
 
-function toRateFor(toW: any, fromW: any, bookRate: number, toAvg: number | null, rates: Record<string, { rate?: number }>, fromAmount: number, toAmount: number) {
+function toRateFor(toW: any, fromW: any, bookRate: number, toAvg: number | null, rates: Record<string, { rate?: number }>, fromAmount: number, toAmount: number, fee: number) {
   if (toW.currency === 'PHP') return 1
   if (toW.currency === fromW.currency) return bookRate
-  const known = foreignBookRate(toW, toAvg, rates)
+  // Money arriving in a foreign wallet uses the latest rate first, like Wallets.
+  const latest = Number(rates[toW.currency]?.rate)
+  const known = latest > 0 ? latest : foreignBookRate(toW, toAvg, rates)
   if (known != null) return known
-  if (fromW.currency === 'PHP' && toAmount > 0) return fromAmount / toAmount
+  const deal = dealRate(fromW.currency, toW.currency, fromAmount, toAmount, fee)
+  if (deal) return deal.rate
   throw new ApiError(400, `A PHP rate is required to value ${toW.currency} in "${toW.name}". Set one with PUT /rates/${toW.currency}. The API never guesses a rate.`)
 }
 
@@ -1551,27 +1560,18 @@ function computeLegs(fromW: any, toW: any, fromAmount: number, fee: number, toAm
   return { fromAmount: round2(fromAmount), toAmount: round2(toAmt), fee: round2(fee) }
 }
 
-async function saveConversionRate(db: any, userId: string, fromW: any, toW: any, fromAmount: number, toAmount: number, fee: number, date: string) {
-  const net = fromAmount - fee
-  // PHP per 1 unit of the foreign currency. USD→PHP uses what arrived per unit sent after the fee.
-  // PHP→USD uses the pesos that left per unit that arrived.
-  if (fromW.currency !== 'PHP' && toW.currency === 'PHP' && net > 0) {
-    await saveRate(db, userId, fromW.currency, toAmount / net, date)
-  } else if (fromW.currency === 'PHP' && toW.currency !== 'PHP' && toAmount > 0) {
-    await saveRate(db, userId, toW.currency, fromAmount / toAmount, date)
-  }
+function conversionRates(fromW: any, toW: any, fromAmount: number, toAmount: number, fee: number, date: string): RateUpdates {
+  const deal = dealRate(fromW.currency, toW.currency, fromAmount, toAmount, fee)
+  return deal ? { [deal.currency]: { rate: deal.rate, date } } : {}
 }
 
-async function syncGapTx(db: any, userId: string, keyName: string, existingId: string | null, gap: number, fromName: string, toName: string, date: string) {
-  if (round2(Math.abs(gap)) < 0.01) {
-    if (existingId) unwrap(await db.from('transactions').delete().eq('id', existingId).eq('user_id', userId))
-    return null
-  }
+function gapEntry(userId: string, keyName: string, existingId: string | null, gap: number, fromName: string, toName: string, date: string) {
+  if (round2(Math.abs(gap)) < 0.01) return null
   const abs = round2(Math.abs(gap))
   const loss = gap > 0
   const category = loss ? FX_FEE_CATEGORY : FX_GAIN_CATEGORY
-  await ensureCustomCategory(db, userId, category, loss ? 'expense' : 'income')
-  const fields = {
+  return {
+    id: existingId || crypto.randomUUID(),
     date,
     category,
     income: loss ? 0 : abs,
@@ -1583,12 +1583,6 @@ async function syncGapTx(db: any, userId: string, keyName: string, existingId: s
     fx_rate: 1,
     user_id: userId
   }
-  if (existingId) {
-    const { user_id, ...update } = fields
-    unwrap(await db.from('transactions').update(update).eq('id', existingId).eq('user_id', userId))
-    return unwrap(await db.from('transactions').select('*').eq('id', existingId).eq('user_id', userId).maybeSingle())
-  }
-  return unwrap(await db.from('transactions').insert(fields).select().single())
 }
 
 function publicTransfer(tr: any, accounts: any[], gap: any, names: Record<string, string>) {
@@ -1604,6 +1598,7 @@ function publicTransfer(tr: any, accounts: any[], gap: any, names: Record<string
     from_amount: round2(Number(tr.from_amount)),
     to_amount: round2(Number(tr.to_amount)),
     fee: round2(Number(tr.fee_amount) || 0),
+    ...(tr.plan_action ? { plan_action: tr.plan_action } : {}),
     notes: tr.notes || null,
     fee_tx_id: tr.fee_tx_id || null,
     gap: gap ? publicTx(gap, names) : null
@@ -1616,17 +1611,20 @@ function splitTransfer(view: any) {
 }
 
 async function walletHasActivity(db: any, userId: string, id: string) {
-  const txs = unwrap(await db.from('transactions').select('id').eq('user_id', userId).eq('account_id', id)) as any[]
-  const funded = unwrap(await db.from('transactions').select('id').eq('user_id', userId).eq('from_account_id', id)) as any[]
-  const outF = unwrap(await db.from('transfers').select('id').eq('user_id', userId).eq('from_account_id', id)) as any[]
-  const inn = unwrap(await db.from('transfers').select('id').eq('user_id', userId).eq('to_account_id', id)) as any[]
-  return (txs?.length || 0) + (funded?.length || 0) + (outF?.length || 0) + (inn?.length || 0) > 0
+  const refs = [['transactions','account_id'], ['transactions','from_account_id'],
+    ['transfers','from_account_id'], ['transfers','to_account_id'], ['wallet_checks','account_id']]
+  const matches = await Promise.all(refs.map(([table, key]) =>
+    db.from(table).select('id').eq('user_id', userId).eq(key, id).limit(1).then(unwrap)))
+  return matches.some(rows => rows.length > 0)
 }
 
 async function getAccounts(db: any, userId: string, q: URLSearchParams) {
   const all = q.get('all') === '1' || q.get('all') === 'true'
-  const snap = await walletSnapshot(db, userId, all)
-  return { wallets: snap.wallets, totals: snap.totals }
+  const today = todayISO()
+  const date = q.get('date') ?? today
+  if (!isValidDate(date) || date > today) throw new ApiError(400, 'Use a Manila date through today (YYYY-MM-DD).')
+  const snap = await walletSnapshot(db, userId, all, date)
+  return { ...(q.has('date') ? { as_of: date } : {}), wallets: snap.wallets, totals: snap.totals }
 }
 
 async function postAccount(db: any, userId: string, body: any) {
@@ -1692,7 +1690,7 @@ async function patchAccount(db: any, userId: string, id: string, body: any) {
     const currency = parseCurrencyCode(body.currency)
     if (currency !== account.currency) {
       if (await walletHasActivity(db, userId, id)) {
-        throw new ApiError(409, 'Currency cannot change once a wallet has entries or transfers.')
+        throw new ApiError(409, 'Currency cannot change once a wallet has entries, transfers or balance checks.')
       }
       update.currency = currency
       nextCurrency = currency
@@ -1712,53 +1710,51 @@ async function patchAccount(db: any, userId: string, id: string, body: any) {
 }
 
 async function reconcileAccount(db: any, userId: string, keyName: string, id: string, body: any) {
-  knownFields(body, ['actual', 'fx_rate', 'date'])
-  if (body.actual === undefined) throw new ApiError(400, 'actual is required.')
+  knownFields(body, ['actual', 'fx_rate', 'date', 'expected'])
+  for (const field of ['actual', 'expected']) {
+    const v = body[field]
+    if (field === 'expected' && v === undefined) continue
+    if (typeof v !== 'number' && !(typeof v === 'string' && v.replace(/,/g, '').trim())) {
+      throw new ApiError(400, field + ' must be a balance in the wallet currency.')
+    }
+  }
   const actual = parseSignedAmount(body.actual, 'actual')
+  const expected = body.expected === undefined ? null : parseSignedAmount(body.expected, 'expected')
   const date = body.date == null || body.date === '' ? todayISO() : body.date
   if (!isValidDate(date)) throw new ApiError(400, `date must look like YYYY-MM-DD, got "${body.date}"`)
-  const snap = await walletSnapshot(db, userId, true)
-  const account = snap.accounts.find((a) => a.id === id)
+  if (date > todayISO()) throw new ApiError(400, 'The statement date cannot be in the future.')
+  const accounts = await loadUserAccounts(db, userId)
+  const account = accounts.find((a) => a.id === id)
   if (!account) throw new ApiError(404, `No wallet with id ${id}.`)
   assertOnOrAfterOpening(date, [account])
-  const current = snap.wallets.find((w) => w.id === id)
-  const balance = current?.balance ?? 0
-  const difference = round2(actual - balance)
-  if (difference === 0) return { changed: false, balance }
-  const fx = parseFxRate(body.fx_rate, account.currency)
-  const original = round2(Math.abs(difference))
-  const php = round2(original * fx)
-  const up = difference > 0
-  const tx = unwrap(await db.from('transactions').insert({
-    user_id: userId,
-    date,
-    category: RECONCILIATION_CATEGORY,
-    income: up ? php : 0,
-    expense: up ? 0 : php,
-    notes: tagged(`Reconciliation: balance set to ${actual.toFixed(2)}`, keyName),
-    account_id: account.id,
-    currency: account.currency,
-    original_amount: original,
-    fx_rate: fx
-  }).select().single())
-  if (account.currency !== 'PHP') await saveRate(db, userId, account.currency, fx, date)
+  // A matching statement has no FX amount to convert. The RPC requires a
+  // rate for any foreign difference and saves it alongside the adjustment.
+  const fx = account.currency !== 'PHP' && (body.fx_rate == null || body.fx_rate === '')
+    ? null
+    : parseFxRate(body.fx_rate, account.currency)
+  const result = await db.rpc('reconcile_wallet', {
+    p_user_id: userId, p_account_id: id, p_date: date, p_actual: actual, p_expected: expected,
+    p_currency: account.currency, p_kind: account.kind,
+    p_fx_rate: fx, p_notes: tagged(`Reconciliation: balance set to ${actual.toFixed(2)}`, keyName)
+  })
+  const saved = unwrap(result)
+  if (!saved.changed) return { changed: false, balance: saved.balance }
   return {
     changed: true,
-    difference,
-    balance: actual,
-    transaction: publicTx(tx, accountNameMap(snap.accounts))
+    difference: saved.difference,
+    balance: saved.balance,
+    transaction: publicTx(saved.transaction, accountNameMap(accounts))
   }
 }
 
 async function getTransfers(db: any, userId: string, q: URLSearchParams) {
   const { month, start, end } = monthBounds(q.get('month'))
-  const rows = unwrap(
-    await db.from('transfers').select('*').eq('user_id', userId).gte('date', start).lt('date', end)
-  ) as any[]
-  const ids = (rows || []).map((r) => r.fee_tx_id).filter(Boolean)
-  const gaps = ids.length
-    ? unwrap(await db.from('transactions').select('*').eq('user_id', userId).in('id', ids)) as any[]
-    : []
+  const rows = await ledgerRows(db, userId, 'transfers', start, end)
+  const ids = rows.map(r => r.fee_tx_id).filter(Boolean)
+  const gaps = []
+  for (let i = 0; i < ids.length; i += 80) {
+    gaps.push(...unwrap(await db.from('transactions').select('*').eq('user_id', userId).in('id', ids.slice(i, i+80))))
+  }
   const gapById: Record<string, any> = {}
   for (const g of gaps || []) gapById[g.id] = g
   const accounts = await loadUserAccounts(db, userId)
@@ -1770,68 +1766,23 @@ async function getTransfers(db: any, userId: string, q: URLSearchParams) {
   return { month, count: transfers.length, transfers }
 }
 
-async function postTransfer(db: any, userId: string, keyName: string, body: any) {
+async function saveTransfer(db: any, userId: string, keyName: string, body: any, requestId: RequestId, id?: string) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, 'Request body must be a transfer object.')
   knownFields(body, TRANSFER_FIELDS)
-  if (body.from == null || body.from === '' || body.to == null || body.to === '') {
-    throw new ApiError(400, 'from and to are required (wallet name or id).')
-  }
-  if (body.from_amount === undefined) throw new ApiError(400, 'from_amount is required.')
-  const fromAmount = parseAmount(body.from_amount)
-  const fee = body.fee == null || body.fee === '' ? 0 : parseAmount(body.fee, true)
-  const rate = parseOptionalRate(body.rate)
-  const toGiven = body.to_amount == null || body.to_amount === '' ? null : parseAmount(body.to_amount)
-  const date = body.date == null || body.date === '' ? todayISO() : body.date
-  if (!isValidDate(date)) throw new ApiError(400, `date must look like YYYY-MM-DD, got "${body.date}"`)
-  const snap = await walletSnapshot(db, userId, true)
-  const fromW = requireActiveWallet(snap.accounts, body.from)
-  const toW = requireActiveWallet(snap.accounts, body.to)
-  if (fromW.id === toW.id) throw new ApiError(400, 'from and to must be different wallets.')
-  assertOnOrAfterOpening(date, [fromW, toW])
-  const legs = computeLegs(fromW, toW, fromAmount, fee, toGiven, rate)
-  const fromPub = snap.wallets.find((w) => w.id === fromW.id)
-  const toPub = snap.wallets.find((w) => w.id === toW.id)
-  const book = bookRateFor(fromW, fromPub?.avg_in_rate ?? null, snap.rates)
-  const toRate = toRateFor(toW, fromW, book, toPub?.avg_in_rate ?? null, snap.rates, legs.fromAmount, legs.toAmount)
-  const gap = transferGapPhp({
-    fromAmount: legs.fromAmount, toAmount: legs.toAmount, fromCur: fromW.currency, toCur: toW.currency, bookRate: book, toRate
-  })
-  let gapTx: any = null
-  try {
-    gapTx = await syncGapTx(db, userId, keyName, null, gap, fromW.name, toW.name, date)
-    const saved = unwrap(await db.from('transfers').insert({
-      user_id: userId,
-      date,
-      from_account_id: fromW.id,
-      to_account_id: toW.id,
-      from_amount: legs.fromAmount,
-      to_amount: legs.toAmount,
-      fee_amount: legs.fee,
-      fee_tx_id: gapTx?.id ?? null,
-      notes: tagged(String(body.notes ?? '').trim().slice(0, MAX_NOTES), keyName)
-    }).select().single())
-    await saveConversionRate(db, userId, fromW, toW, legs.fromAmount, legs.toAmount, legs.fee, date)
-    return splitTransfer(publicTransfer(saved, snap.accounts, gapTx, accountNameMap(snap.accounts)))
-  } catch (e) {
-    if (gapTx?.id) await db.from('transactions').delete().eq('id', gapTx.id).eq('user_id', userId)
-    throw e
-  }
-}
-
-async function patchTransfer(db: any, userId: string, keyName: string, id: string, body: any) {
-  knownFields(body, TRANSFER_FIELDS)
-  if (!TRANSFER_FIELDS.some((k) => body[k] !== undefined)) {
+  if (id && !TRANSFER_FIELDS.some((k) => body[k] !== undefined)) {
     throw new ApiError(400, `Nothing to change. Send at least one of: ${TRANSFER_FIELDS.join(', ')}.`)
   }
-  const existing = unwrap(await db.from('transfers').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
-  if (!existing) throw new ApiError(404, `No transfer with id ${id}.`)
+  if (!id && (!body.from || !body.to)) throw new ApiError(400, 'from and to are required (wallet name or id).')
+  if (!id && body.from_amount === undefined) throw new ApiError(400, 'from_amount is required.')
+  const existing = id
+    ? unwrap(await db.from('transfers').select('*').eq('id', id).eq('user_id', userId).maybeSingle())
+    : null
+  if (id && !existing) throw new ApiError(404, `No transfer with id ${id}.`)
   const snap = await walletSnapshot(db, userId, true)
   const names = accountNameMap(snap.accounts)
-  const beforeGap = existing.fee_tx_id
+  const beforeGap = existing?.fee_tx_id
     ? unwrap(await db.from('transactions').select('*').eq('id', existing.fee_tx_id).eq('user_id', userId).maybeSingle())
     : null
-  const before = publicTransfer(existing, snap.accounts, beforeGap, names)
-
   const fromW = body.from !== undefined
     ? requireActiveWallet(snap.accounts, body.from)
     : snap.accounts.find((a) => a.id === existing.from_account_id)
@@ -1840,48 +1791,62 @@ async function patchTransfer(db: any, userId: string, keyName: string, id: strin
     : snap.accounts.find((a) => a.id === existing.to_account_id)
   if (!fromW || !toW) throw new ApiError(400, 'That transfer points at a wallet that no longer exists.')
   if (fromW.id === toW.id) throw new ApiError(400, 'from and to must be different wallets.')
-
-  const fromAmount = body.from_amount !== undefined ? parseAmount(body.from_amount) : round2(Number(existing.from_amount))
+  const fromAmount = parseAmount(body.from_amount === undefined ? existing.from_amount : body.from_amount)
   const fee = body.fee !== undefined
     ? (body.fee == null || body.fee === '' ? 0 : parseAmount(body.fee, true))
-    : round2(Number(existing.fee_amount) || 0)
-  const rate = body.rate !== undefined ? parseOptionalRate(body.rate) : null
-  let toGiven: number | null = body.to_amount !== undefined
-    ? (body.to_amount == null || body.to_amount === '' ? null : parseAmount(body.to_amount))
-    : round2(Number(existing.to_amount))
-  // A new rate, fee or amount replaces an omitted to_amount. An explicit to_amount always wins.
-  if (body.to_amount === undefined && (
-    (body.rate !== undefined && fromW.currency !== toW.currency) ||
-    (fromW.currency === toW.currency && (body.fee !== undefined || body.from_amount !== undefined || body.from !== undefined || body.to !== undefined))
-  )) {
-    toGiven = null
-  }
-  const date = body.date !== undefined ? body.date : dayOf(existing.date)
+    : round2(Number(existing?.fee_amount) || 0)
+  const rate = parseOptionalRate(body.rate)
+  // Keep the original destination amount unless a new rate or same-currency
+  // amount/fee should recalculate it. An explicit to_amount always wins.
+  let toGiven: number | null = body.to_amount == null || body.to_amount === '' ? null : parseAmount(body.to_amount)
+  const sameCurrency = fromW.currency === toW.currency
+  const recalc = sameCurrency
+    ? ['from', 'to', 'from_amount', 'fee'].some(k => body[k] !== undefined)
+    : body.rate !== undefined
+  if (existing && body.to_amount === undefined && !recalc) toGiven = round2(Number(existing.to_amount))
+  const date = !existing && (body.date == null || body.date === '')
+    ? todayISO() : body.date === undefined ? dayOf(existing.date) : body.date
   if (!isValidDate(date)) throw new ApiError(400, `date must look like YYYY-MM-DD, got "${body.date}"`)
   assertOnOrAfterOpening(date, [fromW, toW])
   const legs = computeLegs(fromW, toW, fromAmount, fee, toGiven, rate)
-  const fromPub = snap.wallets.find((w) => w.id === fromW.id)
-  const toPub = snap.wallets.find((w) => w.id === toW.id)
-  const book = bookRateFor(fromW, fromPub?.avg_in_rate ?? null, snap.rates)
-  const toRate = toRateFor(toW, fromW, book, toPub?.avg_in_rate ?? null, snap.rates, legs.fromAmount, legs.toAmount)
-  const gap = transferGapPhp({
-    fromAmount: legs.fromAmount, toAmount: legs.toAmount, fromCur: fromW.currency, toCur: toW.currency, bookRate: book, toRate
-  })
-  const gapTx = await syncGapTx(db, userId, keyName, existing.fee_tx_id || null, gap, fromW.name, toW.name, date)
-  const update = {
-    date,
-    from_account_id: fromW.id,
-    to_account_id: toW.id,
-    from_amount: legs.fromAmount,
-    to_amount: legs.toAmount,
-    fee_amount: legs.fee,
-    fee_tx_id: gapTx?.id ?? null,
-    notes: body.notes !== undefined ? tagged(String(body.notes ?? '').trim().slice(0, MAX_NOTES), keyName) : existing.notes
+  const sameWallets = existing?.from_account_id === fromW.id && existing?.to_account_id === toW.id
+  const sameMoney = sameWallets && legs.fromAmount === Number(existing.from_amount)
+    && legs.toAmount === Number(existing.to_amount) && legs.fee === Number(existing.fee_amount)
+  const requestedAction = body.plan_action === undefined ? existing?.plan_action : body.plan_action
+  const action = sameMoney && date === existing.date && requestedAction === existing.plan_action
+    ? requestedAction ?? null : planAction(requestedAction, fromW, toW)
+  if (action && (!sameWallets || action !== existing.plan_action) && paycheckWallets(snap.wallets) && isHubTransfer(fromW, toW)) {
+    throw new ApiError(400, 'Use a plain transfer for this route. Omit plan_action to avoid counting the same funds twice.')
   }
-  unwrap(await db.from('transfers').update(update).eq('id', id).eq('user_id', userId))
-  await saveConversionRate(db, userId, fromW, toW, legs.fromAmount, legs.toAmount, legs.fee, date)
-  const after = publicTransfer({ ...existing, ...update }, snap.accounts, gapTx, names)
-  return { before: splitTransfer(before), after: splitTransfer(after) }
+  let book = sameWallets ? existing.book_rate : null
+  let toRate = sameWallets ? existing.to_rate : null
+  let gapTx = beforeGap && { ...beforeGap, date }
+  if (!sameMoney) {
+    const fromPub = snap.wallets.find((w) => w.id === fromW.id)
+    const toPub = snap.wallets.find((w) => w.id === toW.id)
+    book = wiseRate(fromW, toW, legs.fromAmount, legs.toAmount, legs.fee) ?? book
+    book ??= bookRateFor(fromW, fromPub?.avg_in_rate ?? null, snap.rates)
+    toRate ??= toRateFor(toW, fromW, book, toPub?.avg_in_rate ?? null, snap.rates, legs.fromAmount, legs.toAmount, legs.fee)
+    const gap = transferGapPhp({
+      fromAmount: legs.fromAmount, toAmount: legs.toAmount, fromCur: fromW.currency, toCur: toW.currency, bookRate: book, toRate
+    })
+    gapTx = gapEntry(userId, keyName, existing?.fee_tx_id, gap, fromW.name, toW.name, date)
+  }
+  const transfer = {
+    id: id ?? crypto.randomUUID(), user_id: userId, date,
+    from_account_id: fromW.id, to_account_id: toW.id,
+    from_currency: fromW.currency, to_currency: toW.currency,
+    from_amount: legs.fromAmount, to_amount: legs.toAmount,
+    fee_amount: legs.fee, fee_tx_id: gapTx?.id ?? null,
+    book_rate: book, to_rate: toRate, plan_action: action,
+    notes: existing && body.notes === undefined ? existing.notes : tagged(String(body.notes ?? '').trim().slice(0, MAX_NOTES), keyName)
+  }
+  const after = splitTransfer(publicTransfer(transfer, snap.accounts, gapTx, names))
+  const result = existing
+    ? { before: splitTransfer(publicTransfer(existing, snap.accounts, beforeGap, names)), after }
+    : after
+  const rates = sameMoney ? {} : conversionRates(fromW, toW, legs.fromAmount, legs.toAmount, legs.fee, date)
+  return commitEntries(db, userId, requestId, gapTx ? [gapTx] : [], rates, result, transfer, existing)
 }
 
 async function getRates(db: any, userId: string) {
@@ -1957,7 +1922,7 @@ export async function handle(req: Request, db: any): Promise<Response> {
     const transferId = /^\/transfers\/([^/]+)$/.exec(route)?.[1]
     if (transferId && method === 'PATCH') {
       if (!UUID_RE.test(transferId)) throw new ApiError(404, `No transfer with id ${transferId}.`)
-      return json(await patchTransfer(db, userId, keyName, transferId, await readBody(req)))
+      return json(await saveTransfer(db, userId, keyName, await readBody(req), null, transferId))
     }
     const rateCur = /^\/rates\/([^/]+)$/.exec(route)?.[1]
     if (rateCur && method === 'PUT') {
@@ -1970,9 +1935,9 @@ export async function handle(req: Request, db: any): Promise<Response> {
       case 'GET /categories': return json(await getCategories(db, userId))
       case 'POST /categories': return json(await postCategory(db, userId, await readBody(req)), 201)
       case 'GET /transactions': return json(await getTransactions(db, userId, q))
-      case 'POST /transactions': return json(await postTransactions(db, userId, keyName, await readBody(req)), 201)
-      case 'GET /summary': return json(await getSummary(db, userId, q))
-      case 'GET /report': return json(await getReport(db, userId, q))
+      case 'POST /transactions': return json(await postMoney(req, db, userId, keyName, route), 201)
+      case 'GET /summary': return json(await period(db, userId, q))
+      case 'GET /report': return json(await period(db, userId, q, true))
       case 'GET /history': return json(await getHistory(db, userId))
       case 'GET /budget': return json(await getBudget(db, userId, q))
       case 'PUT /budget': return json(await putBudget(db, userId, await readBody(req)))
@@ -1983,7 +1948,7 @@ export async function handle(req: Request, db: any): Promise<Response> {
       case 'GET /accounts': return json(await getAccounts(db, userId, q))
       case 'POST /accounts': return json(await postAccount(db, userId, await readBody(req)), 201)
       case 'GET /transfers': return json(await getTransfers(db, userId, q))
-      case 'POST /transfers': return json(await postTransfer(db, userId, keyName, await readBody(req)), 201)
+      case 'POST /transfers': return json(await postMoney(req, db, userId, keyName, route), 201)
       case 'GET /rates': return json(await getRates(db, userId))
     }
     throw new ApiError(404, `No such endpoint: ${key}. Call GET / for the list.`)
