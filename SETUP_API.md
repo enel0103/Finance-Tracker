@@ -13,8 +13,9 @@ verify a backup first, then apply all later migrations in filename order,
 starting with `20261218_api_writes.sql`, before deploying this API and app.
 Existing keys and the API address stay the same.
 Test the migration and old bot requests in isolation before a live rollout.
-The three new migrations, in order, are `20261218_api_writes.sql`,
-`20261219_reconciliation.sql` and `20261220_carryover.sql`. The earlier
+The new migrations, in order, are `20261218_api_writes.sql`,
+`20261219_reconciliation.sql`, `20261220_carryover.sql` and
+`20261221_loan_writes.sql`. The earlier
 `20260501_base.sql` creates the three base tables on empty projects.
 
 **Local verification** uses Node 24 and the committed npm lockfile. Run
@@ -137,7 +138,10 @@ Notes:
   back as Loan income, and editing keeps that expense in step.
   `remind_every_days` defaults to 7.
 - `link_transaction_id` turns an existing Loan expense into a loan instead of
-  recording a second one (the amount must match).
+  recording a second one. The PHP amount and lending date must match.
+  The original wallet is retained unless you specify another one.
+  Loan batches, edits and settlements commit together with their linked
+  transactions. On a conflict, reload the loan before retrying.
 - The same loan (borrower, amount, date) sent twice within a minute is
   refused with `409`.
 - `account` on a transaction is a wallet name (any case) or id. Leave it out

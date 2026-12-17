@@ -1322,60 +1322,20 @@ async function postLoans(db: any, userId: string, keyName: string, body: any) {
     }
   })
 
-  const created: string[] = []
-  const rollback = async () => {
-    if (created.length) await db.from('transactions').delete().in('id', created).eq('user_id', userId)
-  }
-  const rows = []
-  try {
-    for (const p of plans) {
-      let lendTxId = p.linkId
-      if (p.deduct && !lendTxId) {
-        const tx = unwrap(
-          await db.from('transactions').insert({
-            date: p.date,
-            category: LOAN_CATEGORY,
-            income: 0,
-            expense: p.amount,
-            notes: tagged(lendNote(p.borrower, p.notes || null), keyName),
-            user_id: userId,
-            account_id: p.accountId,
-            currency: 'PHP',
-            original_amount: p.amount,
-            fx_rate: 1
-          }).select('id').single()
-        )
-        created.push(tx.id)
-        lendTxId = tx.id
-      } else if (lendTxId && p.accountId) {
-        unwrap(await db.from('transactions').update({
-          account_id: p.accountId,
-          currency: 'PHP',
-          original_amount: p.amount,
-          fx_rate: 1
-        }).eq('id', lendTxId).eq('user_id', userId))
+  const saved = unwrap(await db.rpc('write_loans', {
+    p_user_id: userId,
+    p_changes: plans.map(p => ({
+      action: 'create', id: crypto.randomUUID(), link_id: p.linkId, check_recent: true,
+      note: tagged(lendNote(p.borrower, p.notes || null), keyName),
+      fields: {
+        borrower: p.borrower, amount: p.amount, date_lent: p.date,
+        remind_every_days: p.remind, notes: tagged(p.notes, keyName),
+        deduct: p.deduct, account_id: p.accountId, repay_account_id: p.repayAccountId
       }
-      rows.push({
-        user_id: userId,
-        borrower: p.borrower,
-        amount: p.amount,
-        date_lent: p.date,
-        remind_every_days: p.remind,
-        notes: tagged(p.notes, keyName),
-        deduct: p.deduct,
-        is_settled: false,
-        lend_tx_id: lendTxId,
-        account_id: p.accountId,
-        repay_account_id: p.repayAccountId
-      })
-    }
-    const saved = unwrap(await db.from('loans').insert(rows).select()) as any[]
-    const names = accountNameMap(accounts)
-    return { saved: saved.length, loans: saved.map((l) => publicLoan(l, names)) }
-  } catch (e) {
-    await rollback()
-    throw e
-  }
+    }))
+  })) as any[]
+  const names = accountNameMap(accounts)
+  return { saved: saved.length, loans: saved.map(l => publicLoan(l, names)) }
 }
 
 const LOAN_EDIT_FIELDS = ['borrower', 'amount', 'date_lent', 'notes', 'remind_every_days']
@@ -1399,7 +1359,7 @@ async function patchLoan(db: any, userId: string, keyName: string, id: string, b
     if (!row) throw new ApiError(404, `No loan with id ${id}.`)
     return row
   }
-  let loan = await load()
+  const loan = await load()
 
   const edits = LOAN_EDIT_FIELDS.filter((k) => body[k] !== undefined)
   // Validate edits before changing anything. account / repay_account are PHP wallets only.
@@ -1422,50 +1382,18 @@ async function patchLoan(db: any, userId: string, keyName: string, id: string, b
     throw new ApiError(409, 'This loan is already settled. Send is_settled: false first (or in the same request) to change it.')
   }
 
-  // Lock and re-read the loan in Postgres before creating or removing money.
-  const transition = async (paid: boolean) => unwrap(await db.rpc('set_loan_settlement', {
-    p_user_id: userId, p_loan_id: id, p_settled: paid, p_date: paid ? settledAt : null,
-    p_account_id: repayId, p_key_name: keyName
+  const fields: Record<string, unknown> = edits.length ? { ...next } : {}
+  if (body.account !== undefined) fields.account_id = accountId
+  if (body.repay_account !== undefined && body.is_settled !== true) fields.repay_account_id = repayId
+  const [saved] = unwrap(await db.rpc('write_loans', {
+    p_user_id: userId,
+    p_changes: [{
+      action: 'edit', id, expected: loan, fields,
+      ...(edits.length ? { note: lendNote(next.borrower, next.notes) } : {}),
+      settled: body.is_settled, paid_date: settledAt, paid_wallet: repayId, key_name: keyName
+    }]
   }))
-  if (body.is_settled === false) loan = await transition(false)
-
-  // A repeated settlement must not move the original repayment between wallets.
-  const editRepayment = body.repay_account !== undefined && body.is_settled !== true
-  const walletTouched = body.account !== undefined || editRepayment
-  if (edits.length || walletTouched) {
-    if (loan.deduct && loan.lend_tx_id && (edits.length || body.account !== undefined)) {
-      const txUpdate: Record<string, unknown> = {
-        account_id: accountId,
-        currency: 'PHP',
-        original_amount: edits.length ? next.amount : round2(loan.amount),
-        fx_rate: 1
-      }
-      if (edits.length) {
-        txUpdate.date = next.date_lent
-        txUpdate.expense = next.amount
-        txUpdate.notes = lendNote(next.borrower, next.notes)
-      }
-      unwrap(await db.from('transactions').update(txUpdate).eq('id', loan.lend_tx_id).eq('user_id', userId))
-    }
-    const loanUpdate: Record<string, unknown> = {}
-    if (edits.length) Object.assign(loanUpdate, next)
-    if (body.account !== undefined) loanUpdate.account_id = accountId
-    if (editRepayment) loanUpdate.repay_account_id = repayId
-    unwrap(await db.from('loans').update(loanUpdate).eq('id', id).eq('user_id', userId))
-    loan = await load()
-    if (editRepayment && loan.repay_tx_id) {
-      unwrap(await db.from('transactions').update({
-        account_id: repayId,
-        currency: 'PHP',
-        original_amount: round2(loan.amount),
-        fx_rate: 1
-      }).eq('id', loan.repay_tx_id).eq('user_id', userId))
-    }
-  }
-
-  if (body.is_settled === true) loan = await transition(true)
-
-  return { loan: publicLoan(loan, accountNameMap(accounts)) }
+  return { loan: publicLoan(saved, accountNameMap(accounts)) }
 }
 
 // ── Wallets, transfers, rates ──────────────────────────────────────────────

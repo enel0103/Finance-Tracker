@@ -15,104 +15,23 @@ import { getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
 
 const REMIND_PRESETS = [3, 7, 10, 14, 30]
-const LOAN_CATEGORY = 'Loan'
-
-function loanExpense(fields) {
-  return {
-    date: fields.date_lent,
-    expense: fields.amount,
-    income: 0,
-    category: LOAN_CATEGORY,
-    notes: `Lent to ${fields.borrower}${fields.notes ? ` — ${fields.notes}` : ''}`,
-    account_id: fields.account_id || null,
-    currency: 'PHP',
-    original_amount: fields.amount,
-    fx_rate: 1,
+async function writeLoan(userId, original, fields, draftIds, settlement) {
+  const change = {
+    id: original?.id || draftIds.loan,
+    action: !original ? 'create' : fields || settlement ? 'edit' : 'delete',
+    expected: original,
+    ...settlement
   }
-}
-
-async function checkLoan(userId, loan) {
-  const { data, error } = await supabase.from('loans').select('*')
-    .eq('id', loan.id).eq('user_id', userId).maybeSingle()
-  if (error) throw error
-  if (!data || Object.keys(loan).some(key => loan[key] !== data[key])) {
-    throw new Error('This loan changed elsewhere. Review the latest loan before trying again.')
+  if (fields) {
+    change.fields = fields
+    change.note = `Lent to ${fields.borrower}${fields.notes ? ` — ${fields.notes}` : ''}`
   }
-  if (loan.deduct !== !!loan.lend_tx_id || (loan.deduct && loan.is_settled) !== !!loan.repay_tx_id) {
-    throw new Error('Check the missing or invalid transaction link for this loan.')
-  }
-}
-
-// An error-free response can still mean no row matched. Never advance the
-// loan record unless the linked expense and any repayment were accounted for.
-async function checkedWrite(query, count = 1) {
-  const { data, error, status } = await query.select('id')
-  if (error || data?.length !== count) {
-    const rejected = (status >= 400 && status < 500 && status !== 408) || (!error && data?.length === 0)
-    const message = rejected
-      ? error?.message || 'A record is missing or changed. Review the loan and its transactions.'
-      : 'Save unconfirmed. Check Loans and Transactions before trying again.'
-    throw Object.assign(new Error(message), { rejected })
-  }
-}
-
-// A missing draft means delete. A missing original means create. Settlement
-// itself uses the single database operation below.
-async function writeLoan(userId, original, fields, draftIds) {
-  if (original) {
-    if (fields && original.is_settled) throw new Error('Undo the settlement before editing this loan.')
-    await checkLoan(userId, original)
-  }
-  const linkedIds = [original?.lend_tx_id, original?.repay_tx_id].filter(Boolean)
-  const linked = query => query.eq('user_id', userId).eq('category', LOAN_CATEGORY).in('id', linkedIds)
-  let lend_tx_id = original?.lend_tx_id || null
-  let undo
-  if (linkedIds.length) {
-    const { data: rows, error } = await linked(supabase.from('transactions').select('*'))
-    if (error) throw error
-    if (rows?.length !== linkedIds.length || rows.some(row =>
-      Number(row.id === lend_tx_id ? row.expense : row.income) !== Number(original.amount))) {
-      throw new Error('Check the missing or invalid linked transactions before changing this loan.')
-    }
-    if (!fields?.deduct) {
-      await checkedWrite(linked(supabase.from('transactions').delete()), linkedIds.length)
-      undo = () => checkedWrite(supabase.from('transactions').insert(rows), rows.length)
-      lend_tx_id = null
-    } else {
-      const next = loanExpense(fields)
-      const previous = Object.fromEntries(Object.keys(next).map(key => [key, rows[0][key]]))
-      await checkedWrite(linked(supabase.from('transactions').update(next))
-        .eq('expense', original.amount).eq('date', previous.date))
-      undo = () => checkedWrite(linked(supabase.from('transactions').update(previous))
-        .eq('expense', next.expense).eq('date', next.date).eq('notes', next.notes))
-    }
-  } else if (fields?.deduct) {
-    lend_tx_id = draftIds.expense
-    await checkedWrite(supabase.from('transactions').insert({
-      id: lend_tx_id, user_id: userId, ...loanExpense(fields)
-    }))
-    undo = () => checkedWrite(supabase.from('transactions').delete()
-      .eq('id', lend_tx_id).eq('user_id', userId).eq('category', LOAN_CATEGORY))
-  }
-
-  try {
-    const loans = supabase.from('loans')
-    if (original) {
-      const query = fields ? loans.update({ ...fields, lend_tx_id }) : loans.delete()
-      await checkedWrite(query.eq('id', original.id).eq('user_id', userId)
-        .eq('is_settled', original.is_settled).eq('deduct', original.deduct)
-        .eq('amount', original.amount).eq('date_lent', original.date_lent))
-    } else {
-      await checkedWrite(loans.insert({ ...fields, id: draftIds.loan, user_id: userId, is_settled: false, lend_tx_id }))
-    }
-  } catch (error) {
-    // A lost response may have committed. Undo only a definite rejection.
-    if (undo && error.rejected) {
-      try { await undo() } catch {
-        throw new Error('Could not restore the linked transactions. Review Loans and Transactions before trying again.')
-      }
-    }
-    throw error
+  const { data, error, status } = await supabase.rpc('write_loans', {
+    p_user_id: userId, p_changes: [change]
+  })
+  if (error && status >= 400 && status < 500 && status !== 408) throw error
+  if (error || data?.[0]?.id !== change.id) {
+    throw new Error('Save unconfirmed. Check Loans and Transactions before trying again.')
   }
 }
 
@@ -152,7 +71,7 @@ function LoanStatusBadge({ dateLent, remindEveryDays }) {
 function LoanForm({ initial: source, phpWallets, allWallets, walletsReady, onSave, onCancel }) {
   // Keep the loan we began editing for comparison if the bot edits it on resume.
   const [initial] = useState(source)
-  const [draftIds] = useState(() => ({ loan: newTransactionId(), expense: newTransactionId() }))
+  const [draftIds] = useState(() => ({ loan: newTransactionId() }))
   const [borrower, setBorrower] = useState(initial?.borrower || '')
   const [amount, setAmount] = useState(initial?.amount ?? '')
   const [dateLent, setDateLent] = useState(initial?.date_lent || todayISO())
@@ -442,12 +361,9 @@ export default function Loans() {
     }
     setWriting(true)
     try {
-      await checkLoan(user.id, loan)
-      const { error } = await supabase.rpc('set_loan_settlement', {
-        p_user_id: user.id, p_loan_id: loan.id, p_settled: paid,
-        p_date: paid ? todayISO() : null, p_account_id: accountId || null
+      await writeLoan(user.id, loan, null, null, {
+        settled: paid, paid_date: paid ? todayISO() : null, paid_wallet: accountId || null
       })
-      if (error) throw error
       setSettleLoanId(null)
     } catch (error) {
       await notify({ title: 'Check loan status', message: error.message, tone: 'danger' })
