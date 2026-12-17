@@ -15,7 +15,7 @@ self.addEventListener('message', (event) => {
 
 // Handle push notifications
 self.addEventListener('push', (event) => {
-  if (!event.data) return
+  if (import.meta.env.VITE_PUSH_ENABLED !== 'true' || !event.data) return
   let data
   try { data = event.data.json() } catch { return }
 

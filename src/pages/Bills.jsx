@@ -6,7 +6,10 @@ import {
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext.jsx'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
-import { isPushSupported, getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
+import { pushEnabled, getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
+import { billDue } from '../../supabase/functions/_shared/reminders.ts'
+import { useRefresh } from '../lib/useRefresh'
+import { fetchAll } from '../lib/fetchAll'
 import { formatPeso } from '../lib/utils.js'
 
 const DAYS = Array.from({ length: 31 }, (_, i) => i + 1)
@@ -18,18 +21,8 @@ function ordinal(n) {
   return n + (s[(v - 20) % 10] || s[v] || s[0])
 }
 
-function daysUntilDue(dueDay) {
-  const today = new Date()
-  const currentDay = today.getDate()
-  const currentMonth = today.getMonth()
-  const currentYear = today.getFullYear()
-
-  let next = new Date(currentYear, currentMonth, dueDay)
-  if (dueDay <= currentDay) {
-    next = new Date(currentYear, currentMonth + 1, dueDay)
-  }
-  const diff = Math.ceil((next - today) / (1000 * 60 * 60 * 24))
-  return diff
+function daysUntilDue(day) {
+  return billDue(day).days
 }
 
 function BillStatusBadge({ dueDay, remindDaysBefore }) {
@@ -132,6 +125,8 @@ function BillForm({ initial, onSave, onCancel }) {
 export default function Bills() {
   const { user } = useAuth()
   const { confirm } = useConfirm()
+  const refresh = useRefresh()
+  const [loadError, setLoadError] = useState(false)
   const [bills, setBills] = useState([])
   const [loading, setLoading] = useState(true)
   const [showAdd, setShowAdd] = useState(false)
@@ -142,13 +137,16 @@ export default function Bills() {
   const [showInactive, setShowInactive] = useState(false)
 
   const loadBills = useCallback(async () => {
-    const { data } = await supabase
-      .from('bills')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('due_day', { ascending: true })
-    setBills(data || [])
-    setLoading(false)
+    try {
+      const data = await fetchAll(() => supabase.from('bills').select('*', {count:'exact'})
+        .eq('user_id', user.id).order('due_day'))
+      setBills(data)
+      setLoadError(false)
+    } catch {
+      setLoadError(true)
+    } finally {
+      setLoading(false)
+    }
   }, [user.id])
 
   const checkPushStatus = useCallback(async () => {
@@ -159,7 +157,7 @@ export default function Bills() {
   useEffect(() => {
     loadBills()
     checkPushStatus()
-  }, [loadBills, checkPushStatus])
+  }, [loadBills, checkPushStatus, refresh])
 
   const addBill = async (fields) => {
     const { error } = await supabase.from('bills').insert({ ...fields, user_id: user.id, is_active: true })
@@ -231,10 +229,10 @@ export default function Bills() {
             : <BellOff className="w-5 h-5 text-slate-400" />}
           <div>
             <div className="text-sm font-medium">
-              {pushStatus.subscribed ? 'Notifications on' : 'Notifications off'}
+              {!pushEnabled ? 'In-app reminders only' : pushStatus.subscribed ? 'Notifications on' : 'Notifications off'}
             </div>
             <div className="text-xs text-slate-500">
-              {!pushStatus.supported
+              {!pushEnabled ? (pushStatus.subscribed ? "Push is unavailable. Disconnect this device below." : "Check this page for reminders. Push is unavailable.") : !pushStatus.supported
                 ? 'Not supported in this browser'
                 : pushStatus.subscribed
                   ? 'You\'ll receive reminders before bills are due'
@@ -245,7 +243,10 @@ export default function Bills() {
             )}
           </div>
         </div>
-        {pushStatus.supported && (
+        {!pushEnabled && pushStatus.subscribed && (
+          <button className="btn-ghost" disabled={pushLoading} onClick={handlePushToggle}>Disconnect</button>
+        )}
+        {pushEnabled && pushStatus.supported && (
           <button
             onClick={handlePushToggle}
             disabled={pushLoading}
@@ -264,7 +265,7 @@ export default function Bills() {
       </div>
 
       {/* Upcoming alert */}
-      {upcomingBills.length > 0 && (
+      {!loadError && upcomingBills.length > 0 && (
         <div className="card border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 space-y-2">
           <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400 font-medium text-sm">
             <AlarmClock className="w-4 h-4" />
@@ -274,7 +275,7 @@ export default function Bills() {
             <div key={b.id} className="flex justify-between text-sm">
               <span className="text-slate-700 dark:text-slate-300">{b.name}</span>
               <span className="text-amber-600 dark:text-amber-400 font-medium">
-                {b.amount ? formatPeso(b.amount) : ''} · Due {ordinal(b.due_day)}
+                {b.amount ? formatPeso(b.amount) : ''} · Due {billDue(b.due_day).date}
               </span>
             </div>
           ))}
@@ -292,7 +293,9 @@ export default function Bills() {
       )}
 
       {/* Bills list */}
-      {loading ? (
+      {loadError ? (
+        <div className="card" role="alert">Could not sync bills. <button className="underline" onClick={loadBills}>Retry</button></div>
+      ) : loading ? (
         <div className="text-sm text-slate-400 text-center py-8">Loading…</div>
       ) : activeBills.length === 0 && !showAdd ? (
         <div className="card text-center py-10 space-y-2">
@@ -320,7 +323,7 @@ export default function Bills() {
                       <BillStatusBadge dueDay={bill.due_day} remindDaysBefore={bill.remind_days_before} />
                     </div>
                     <div className="text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span>Due {ordinal(bill.due_day)} of every month</span>
+                      <span>Next due {billDue(bill.due_day).date} · Monthly on the {ordinal(bill.due_day)}{bill.due_day > 28 ? " or last day" : ""}</span>
                       {bill.amount && <span className="font-medium text-slate-700 dark:text-slate-300">{formatPeso(bill.amount)}</span>}
                       <span>Remind {bill.remind_days_before}d before</span>
                     </div>

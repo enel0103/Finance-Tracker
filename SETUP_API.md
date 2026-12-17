@@ -207,13 +207,11 @@ Notes:
 
 ## Bill reminder function
 
-`send-bill-reminders` now rejects calls that do not carry the service role key
-as their bearer token. The scheduled job in `SETUP_PUSH_NOTIFICATIONS.md`
-already sends it. Redeploy for the check to take effect:
-
-```bash
-supabase functions deploy send-bill-reminders
-```
+The app and API calculate due dates in Manila. The bill response includes
+`next_due_date` and `days_until_due`. A bill due today has zero days left.
+In short months it falls on the last available day. See
+[notification setup](SETUP_PUSH_NOTIFICATIONS.md) before enabling push.
+The sender requires server authentication and a separate daily schedule.
 
 ## Paycheck routing
 

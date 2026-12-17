@@ -38,7 +38,7 @@ const MAX_LOAN_NOTES = 120
 const DUPLICATE_WINDOW_MS = 60_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-const TIME_ZONE = 'Asia/Manila'
+import { billDue, manilaDate as todayISO } from '../_shared/reminders.ts'
 const MAX_BATCH = 50
 const MAX_NOTES = 200
 
@@ -90,10 +90,6 @@ const json = (body: unknown, status = 200) =>
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
-function todayISO(): string {
-  // en-CA formats as YYYY-MM-DD.
-  return new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE }).format(new Date())
-}
 
 function isValidDate(s: unknown): s is string {
   if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false
@@ -1098,17 +1094,15 @@ async function putBudget(db: any, userId: string, body: any) {
 }
 
 function publicBill(b: any) {
-  const [y, m, d] = todayISO().split('-').map(Number)
-  const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate()
-  // A due day past the end of a short month falls on its last day.
-  const due = Math.min(b.due_day, daysInMonth)
+  const due = billDue(b.due_day)
   return {
     id: b.id,
     name: b.name,
     amount: b.amount == null ? null : round2(b.amount),
     due_day: b.due_day,
     remind_days_before: b.remind_days_before,
-    days_until_due: due >= d ? due - d : daysInMonth - d + b.due_day,
+    days_until_due: due.days,
+    next_due_date: due.date,
     is_active: b.is_active,
     notes: b.notes || null
   }

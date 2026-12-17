@@ -7,11 +7,12 @@ import { supabase } from '../lib/supabase'
 import { fetchAll } from '../lib/fetchAll'
 import { markSynced, useRefresh } from '../lib/useRefresh'
 import { useAuth } from '../contexts/AuthContext.jsx'
-import { formatPeso, todayISO } from '../lib/utils.js'
+import { loanReminder, manilaDate as todayISO } from '../../supabase/functions/_shared/reminders.ts'
+import { formatPeso } from '../lib/utils.js'
 import { fetchWallets, lastWalletId } from '../lib/ledger.js'
 import { newTransactionId } from '../lib/addTransaction.js'
 import { openingDateError } from '../lib/transactionActivity.js'
-import { getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
+import { pushEnabled, getSubscriptionStatus, enablePush, disablePush } from '../lib/push.js'
 import { useConfirm } from '../contexts/ConfirmContext.jsx'
 
 const REMIND_PRESETS = [3, 7, 10, 14, 30]
@@ -51,20 +52,11 @@ function defaultRepayWalletId(choices, loan) {
   return choices[0]?.id || ''
 }
 
-function daysSince(dateStr) {
-  const lent = new Date(dateStr + 'T00:00:00')
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Math.floor((today - lent) / (1000 * 60 * 60 * 24))
-}
-
 function LoanStatusBadge({ dateLent, remindEveryDays }) {
-  const days = daysSince(dateLent)
-  const cycle = days % remindEveryDays
-  const daysLeft = remindEveryDays - cycle
-
+  const { days, due } = loanReminder(dateLent, remindEveryDays)
+  if (days < 0) return <span className="pill">Scheduled</span>
   if (days === 0) return <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">Lent today</span>
-  if (daysLeft <= 1) return <span className="pill bg-amber-500/10 text-amber-500">Reminder due</span>
+  if (due) return <span className="pill bg-amber-500/10 text-amber-500">Reminder due</span>
   return <span className="pill bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{days}d ago</span>
 }
 
@@ -410,8 +402,7 @@ export default function Loans() {
   const totalLent = activeLoans.reduce((s, l) => s + Number(l.amount), 0)
 
   const dueTodayLoans = activeLoans.filter((l) => {
-    const days = daysSince(l.date_lent)
-    return days > 0 && days % l.remind_every_days === 0
+    return loanReminder(l.date_lent, l.remind_every_days).due
   })
 
   return (
@@ -449,10 +440,10 @@ export default function Loans() {
             : <BellOff className="w-5 h-5 text-slate-400" />}
           <div>
             <div className="text-sm font-medium">
-              {pushStatus.subscribed ? 'Notifications on' : 'Notifications off'}
+              {!pushEnabled ? 'In-app reminders only' : pushStatus.subscribed ? 'Notifications on' : 'Notifications off'}
             </div>
             <div className="text-xs text-slate-500">
-              {!pushStatus.supported
+              {!pushEnabled ? (pushStatus.subscribed ? "Push is unavailable. Disconnect this device below." : "Check this page for reminders. Push is unavailable.") : !pushStatus.supported
                 ? 'Not supported in this browser'
                 : pushStatus.subscribed
                   ? 'You\'ll receive periodic loan reminders'
@@ -461,7 +452,10 @@ export default function Loans() {
             {pushMsg && <div className="text-xs mt-1 text-emerald-600 dark:text-emerald-400">{pushMsg}</div>}
           </div>
         </div>
-        {pushStatus.supported && (
+        {!pushEnabled && pushStatus.subscribed && (
+          <button className="btn-ghost" disabled={pushLoading} onClick={handlePushToggle}>Disconnect</button>
+        )}
+        {pushEnabled && pushStatus.supported && (
           <button
             onClick={handlePushToggle}
             disabled={pushLoading}

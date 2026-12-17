@@ -1,6 +1,7 @@
 import { supabase } from './supabase'
 
 const VAPID_PUBLIC_KEY = import.meta.env.VITE_VAPID_PUBLIC_KEY
+export const pushEnabled = import.meta.env.VITE_PUSH_ENABLED === 'true' && !!VAPID_PUBLIC_KEY
 
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4)
@@ -36,7 +37,7 @@ export async function getSubscriptionStatus(userId) {
 
 export async function enablePush(userId) {
   if (!isPushSupported()) throw new Error('Push notifications not supported in this browser.')
-  if (!VAPID_PUBLIC_KEY) throw new Error('VAPID public key not configured.')
+  if (!pushEnabled) throw new Error('Push delivery is unavailable.')
 
   const permission = await Notification.requestPermission()
   if (permission !== 'granted') throw new Error('Notification permission was denied.')

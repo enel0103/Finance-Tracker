@@ -1,82 +1,11 @@
-# Push Notification Setup Guide
+# Reminder delivery
 
-## 1. Run the SQL migration in Supabase
+Bills and Loans show in-app reminders using the Manila calendar. Background push is off by default.
 
-Go to **Supabase Dashboard → SQL Editor** and paste + run the contents of:
-`supabase/migrations/20260504_bills_and_push.sql`
+## Before enabling delivery
 
-This creates the `bills` and `push_subscriptions` tables with RLS.
-
----
-
-## 2. Add environment variable to Vercel
-
-In **Vercel → Your Project → Settings → Environment Variables**, add:
-
-| Key | Value |
-|-----|-------|
-| `VITE_VAPID_PUBLIC_KEY` | `BDwzzUWt80P3pePSA-19cFcDbSv-vKj1JC0fJybNYlsrt2Pt-LBicCdVxCpaSDTFgoO8jOlBVM7V-6i17CMcx6c` |
-
-Then redeploy (push to git or click "Redeploy" in Vercel).
-
----
-
-## 3. Deploy the Edge Function to Supabase
-
-Install the Supabase CLI if you haven't:
-```bash
-npm install -g supabase
-```
-
-Login and link your project:
-```bash
-supabase login
-supabase link --project-ref qdkslxpaiuzfydsmuoru
-```
-
-Deploy the function:
-```bash
-supabase functions deploy send-bill-reminders
-```
-
-Set the function's secrets in Supabase:
-```bash
-supabase secrets set VAPID_PUBLIC_KEY="BDwzzUWt80P3pePSA-19cFcDbSv-vKj1JC0fJybNYlsrt2Pt-LBicCdVxCpaSDTFgoO8jOlBVM7V-6i17CMcx6c"
-supabase secrets set VAPID_PRIVATE_KEY="T9Nn9uvz6bb4TUXHKUrqnnMK--RWz7SkYeDCbeqYlgM"
-supabase secrets set VAPID_SUBJECT="mailto:enelbryan@gmail.com"
-```
-
----
-
-## 4. Schedule daily reminders (optional but recommended)
-
-In **Supabase → SQL Editor**, enable pg_cron then run:
-
-```sql
-select cron.schedule(
-  'daily-bill-reminders',
-  '0 8 * * *',
-  $$
-  select net.http_post(
-    url    := 'https://qdkslxpaiuzfydsmuoru.supabase.co/functions/v1/send-bill-reminders',
-    headers := '{"Authorization": "Bearer <YOUR_SERVICE_ROLE_KEY>"}'::jsonb
-  );
-  $$
-);
-```
-
-Replace `<YOUR_SERVICE_ROLE_KEY>` with the service role key from Supabase → Settings → API.
-
----
-
-## 5. Install on your phone (PWA)
-
-**Android (Chrome):**
-- Visit the app in Chrome
-- Tap the ⋮ menu → "Add to Home Screen" (or a banner will appear automatically)
-
-**iOS (Safari):**
-- Visit the app in Safari
-- Tap the Share button → "Add to Home Screen"
-
-> Note: Push notifications on iOS require iOS 16.4+ with the app installed as a PWA.
+1. Retire the previously published VAPID pair. Treat the private key as compromised even after removing it from the current guide. Never reuse it.
+2. Generate a fresh P-256 VAPID pair on a trusted device. Store the private key only in the server secret manager. Configure VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY and VAPID_SUBJECT for the sender. Only VITE_VAPID_PUBLIC_KEY belongs in the web build.
+3. Validate the sender and its authentication on an isolated project. Use a trusted scheduler with a server-only credential in a vault. Check delivery to a test device before scheduling production sends. The existing sender needs transport verification.
+4. Set VITE_PUSH_ENABLED=true only after verifying delivery and switching to the new public key. Rebuild the client and service worker. Disconnect old subscriptions and register each device with the new key.
+5. Confirm the daily schedule, device receipt and notification click destination. Never put a private key or scheduler token in the repo, SQL job text or browser build.

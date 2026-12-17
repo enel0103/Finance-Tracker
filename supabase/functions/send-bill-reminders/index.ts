@@ -4,6 +4,8 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
+import { billDue, loanReminder, manilaDate } from '../_shared/reminders.ts'
+
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!
 const SUPABASE_SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
 const VAPID_PUBLIC_KEY = Deno.env.get('VAPID_PUBLIC_KEY')!
@@ -14,13 +16,13 @@ const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT') || 'mailto:admin@yutori.app'
 // Minimal Web Push / VAPID implementation using Deno's built-in crypto
 // ──────────────────────────────────────────────────
 
-function base64UrlDecode(str: string): Uint8Array {
+function base64UrlDecode(str: string): Uint8Array<ArrayBuffer> {
   const padding = '='.repeat((4 - (str.length % 4)) % 4)
   const b64 = (str + padding).replace(/-/g, '+').replace(/_/g, '/')
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
 }
 
-function base64UrlEncode(buf: ArrayBuffer): string {
+function base64UrlEncode(buf: ArrayBuffer | Uint8Array<ArrayBuffer>): string {
   return btoa(String.fromCharCode(...new Uint8Array(buf)))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '')
 }
@@ -56,7 +58,7 @@ async function makeVapidToken(audience: string): Promise<string> {
 }
 
 // Build a minimal PKCS#8 DER wrapper around a raw 32-byte EC private key
-function buildPkcs8(rawKey: Uint8Array): ArrayBuffer {
+function buildPkcs8(rawKey: Uint8Array<ArrayBuffer>): ArrayBuffer {
   // ASN.1 DER for EC private key in PKCS#8 format (prime256v1)
   const oidEcPublicKey = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])
   const oidPrime256v1 = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
@@ -86,13 +88,13 @@ function buildPkcs8(rawKey: Uint8Array): ArrayBuffer {
   return pkcs8.buffer
 }
 
-function derLen(n: number): Uint8Array {
+function derLen(n: number): Uint8Array<ArrayBuffer> {
   if (n < 128) return new Uint8Array([n])
   if (n < 256) return new Uint8Array([0x81, n])
   return new Uint8Array([0x82, (n >> 8) & 0xff, n & 0xff])
 }
 
-function concat(arrays: Uint8Array[]): Uint8Array {
+function concat(arrays: Uint8Array<ArrayBuffer>[]): Uint8Array<ArrayBuffer> {
   const total = arrays.reduce((s, a) => s + a.length, 0)
   const out = new Uint8Array(total)
   let offset = 0
@@ -160,7 +162,7 @@ async function sendPushNotification(subscription: {
   return response.ok || response.status === 201
 }
 
-async function hkdf(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, length: number): Promise<Uint8Array> {
+async function hkdf(ikm: Uint8Array<ArrayBuffer>, salt: Uint8Array<ArrayBuffer>, info: Uint8Array<ArrayBuffer>, length: number): Promise<Uint8Array<ArrayBuffer>> {
   const keyMaterial = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey', 'deriveBits'])
   const bits = await crypto.subtle.deriveBits(
     { name: 'HKDF', hash: 'SHA-256', salt, info },
@@ -169,7 +171,7 @@ async function hkdf(ikm: Uint8Array, salt: Uint8Array, info: Uint8Array, length:
   return new Uint8Array(bits)
 }
 
-function buildInfo(type: string, clientPublicKey: Uint8Array, serverPublicKey: Uint8Array): Uint8Array {
+function buildInfo(type: string, clientPublicKey: Uint8Array<ArrayBuffer>, serverPublicKey: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
   const enc = new TextEncoder()
   const typeBytes = enc.encode(`Content-Encoding: ${type}\0P-256\0`)
   const clientLen = new Uint8Array([(clientPublicKey.length >> 8) & 0xff, clientPublicKey.length & 0xff])
@@ -195,8 +197,10 @@ Deno.serve(async (req) => {
 
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
-  const today = new Date()
-  const currentDay = today.getDate()
+  const today = manilaDate()
+  const {data: loans, error: loansErr} = await supabase.from('loans')
+    .select('id,user_id,date_lent,remind_every_days').eq('is_settled',false)
+  if (loansErr) return new Response('Unable to load loans', {status:500})
 
   // Fetch all active bills
   const { data: bills, error: billsErr } = await supabase
@@ -222,14 +226,7 @@ Deno.serve(async (req) => {
     const sub = subsByUser[bill.user_id]
     if (!sub) continue
 
-    // Calculate days until due this month or next
-    let daysUntil = bill.due_day - currentDay
-    if (daysUntil < 0) {
-      // Already passed this month — next month
-      const daysInMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate()
-      daysUntil = daysInMonth - currentDay + bill.due_day
-    }
-
+    const daysUntil = billDue(bill.due_day, today).days
     if (daysUntil > bill.remind_days_before || daysUntil < 0) continue
 
     const amountStr = bill.amount ? ` (₱${Number(bill.amount).toLocaleString('en-PH')})` : ''
@@ -244,13 +241,29 @@ Deno.serve(async (req) => {
 
     try {
       const ok = await sendPushNotification(sub as { endpoint: string; keys: { p256dh: string; auth: string } }, payload)
-      if (ok) sent++ else failed++
+      if (ok) sent++
+      else failed++
     } catch {
       failed++
     }
   }
 
-  return new Response(JSON.stringify({ sent, failed, checked: (bills || []).length }), {
+  for (const loan of loans || []) {
+    const sub = subsByUser[loan.user_id]
+    if (!sub || !loanReminder(loan.date_lent, loan.remind_every_days, today).due) continue
+    const payload = JSON.stringify({
+      title: 'Loan reminder', body: 'Review your outstanding loan in Yutori.',
+      tag: 'loan-' + loan.id, url: '/loans'
+    })
+    try {
+      const ok = await sendPushNotification(sub as { endpoint: string; keys: { p256dh: string; auth: string } }, payload)
+      if (ok) sent++
+      else failed++
+    } catch {
+      failed++
+    }
+  }
+  return new Response(JSON.stringify({ sent, failed, checked: (bills || []).length + (loans || []).length }), {
     headers: { 'Content-Type': 'application/json' }
   })
 })
