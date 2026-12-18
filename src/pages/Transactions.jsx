@@ -1,5 +1,6 @@
 import { VooAllocation, VooMode } from '../components/VooAllocation'
 import { loadLedger } from '../lib/useLedger'
+import { BufferWarning } from '../components/MariSavings'
 import { paycheckWallets } from '../../supabase/functions/_shared/paycheck.ts'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
@@ -53,7 +54,7 @@ export default function Transactions() {
   const [showManage, setShowManage] = useState(false)
   const [year, setYear] = useState(quickAdd?.year ?? draft?.year ?? now.getFullYear())
   const [month, setMonth] = useState(quickAdd?.month ?? draft?.month ?? now.getMonth())
-  const [{ today, settings }, setPlan] = useState({})
+  const [{ today, settings, mari }, setPlan] = useState({})
   const [txs, setTxs] = useState([])
   const [transfers, setTransfers] = useState([])
   const [loanLinks, setLoanLinks] = useState([])
@@ -179,9 +180,9 @@ export default function Transactions() {
       loadLedger(user.id),
       fetchAll(() => supabase.from('loans').select('id, lend_tx_id, repay_tx_id', { count: 'exact' })
         .eq('user_id', user.id))
-    ]).then(([{ entries, transfers: moves, wallets: accounts, rates: rateMap, paydays, today, settings }, loans]) => {
+    ]).then(([{ entries, transfers: moves, wallets: accounts, rates: rateMap, paydays, today, settings, mari }, loans]) => {
       if (cancelled) return
-      setPlan({today, settings})
+      setPlan({today, settings, mari})
       setTxs([...entries, ...paydays].filter(within))
       setTransfers(moves.filter(within))
       setLoanLinks(loans)
@@ -689,6 +690,8 @@ export default function Transactions() {
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
               />
             </div>
+            {walletsReady && <BufferWarning mari={mari} today={today} date={form.date}
+              wallet={formIsIncome ? form.from_account_id : formWalletId} amount={form.amount} />}
           </fieldset>
           <div className="flex justify-end gap-2">
             <button type="button" disabled={saving} onClick={() => {

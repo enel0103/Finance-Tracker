@@ -3,6 +3,7 @@ import { supabase } from './supabase'
 import { fetchAll } from './fetchAll'
 import { fetchWallets, planRows } from './ledger'
 import { budgetEntries } from './allocations'
+import { mariSavings } from '../../supabase/functions/_shared/mari.ts'
 import { markSynced, useRefresh } from './useRefresh'
 
 const empty = { entries: [], paydays: [], transactions: [], transfers: [], wallets: [], rows: [], kinds: {}, rates: {}, settings: {} }
@@ -15,12 +16,14 @@ export async function loadLedger(userId) {
       .eq('user_id', userId).order('date', { ascending: false })
     return table === 'transactions' ? query.order('created_at', { ascending: false }) : query
   })
-  const [entries, transfers, wallets, prefs, voo] = await Promise.all([
+  const [entries, transfers, wallets, prefs, voo, mariPrefs] = await Promise.all([
     read('transactions'), read('transfers'), fetchWallets(userId, { includeInactive: true }),
     supabase.from('settings').select('key,value').eq('user_id', userId)
       .in('key', ['category_kinds', 'fx_rates', 'emergency_fund_target', 'emergency_fund_current', 'paycheck_plan']),
     fetchAll(() => supabase.from('settings').select('id,key,value', {count: 'exact'})
-      .eq('user_id', userId).like('key', 'voo:%'))
+      .eq('user_id', userId).like('key', 'voo:%')),
+    fetchAll(() => supabase.from('settings').select('id,key,value', {count: 'exact'})
+      .eq('user_id', userId).like('key', 'mari:%'))
   ])
   if (prefs.error) throw prefs.error
   const settings = Object.fromEntries(prefs.data.map(row => [row.key, row.value]))
@@ -29,9 +32,11 @@ export async function loadLedger(userId) {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date())
   const paydays = []
   for (const row of voo) if (row.key.startsWith('voo:')) settings[row.key] = row.value
+  for (const row of mariPrefs) if (row.key.startsWith('mari:')) settings[row.key] = row.value
   const transactions = budgetEntries(entries, transfers, wallets, today, settings, paydays)
   return {
     entries, paydays, today, transactions, transfers, wallets, settings, rows: planRows(transactions, wallets, transfers),
+    mari: mariSavings(wallets, entries, transfers, today, settings),
     kinds: JSON.parse(settings.category_kinds || '{}') || {}, rates: JSON.parse(settings.fx_rates || '{}') || {}
   }
 }

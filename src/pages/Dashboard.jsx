@@ -49,7 +49,7 @@ export default function Dashboard() {
   const now = new Date()
   const [year, setYear] = useState(now.getFullYear())
   const [month, setMonth] = useState(now.getMonth())
-  const { transactions, transfers, rows, wallets, rates, kinds, settings, paydays, loading, refreshing, error, reload } = useLedger(user.id)
+  const { transactions, transfers, rows, wallets, rates, kinds, settings, paydays, loading, refreshing, error, reload, mari } = useLedger(user.id)
   const { start, end } = monthRange(year, month)
   const inMonth = row => row.date >= start && row.date < end
   const txs = rows.filter(inMonth)
@@ -185,7 +185,7 @@ export default function Dashboard() {
         />
       </div>
 
-      {plan && <PaycheckPanel plan={plan} payday={paydays.at(-1)} />}
+      {plan && <PaycheckPanel plan={plan} payday={paydays.at(-1)} mari={mari} userId={user.id} reload={reload} refreshing={refreshing} />}
       <section aria-label="Monthly overview" className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         <SummaryCard
           label="Funds in"

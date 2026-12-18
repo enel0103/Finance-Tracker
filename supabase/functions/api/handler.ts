@@ -11,6 +11,7 @@ import {
 import { paycheckFlow, paycheckWallets, isHubTransfer, wiseRate } from '../_shared/paycheck.ts'
 import { budgetEntries, vooMode } from '../_shared/allocations.ts'
 import { fetchAll } from '../_shared/fetchAll.ts'
+import { mariSavings } from '../_shared/mari.ts'
 
 // Keep in sync with src/lib/constants.js.
 const INCOME_CATEGORIES = ['Salary', 'Freelance']
@@ -43,6 +44,7 @@ const MAX_BATCH = 50
 const MAX_NOTES = 200
 
 const ENDPOINTS = [
+  'MariBank: paycheck_plan.buffer_php is the whole wallet. Use paycheck_plan.mari_savings.available for the available buffer. The first Wise PHP deposit after a Wise USD salary starts a cycle. Never post an expense or transfer to reserve the savings target.',
   'POST /transactions and POST /transfers accept an optional Idempotency-Key header. Use a unique ID per confirmed action, including batches. Retry with the same ID and JSON to retrieve the saved result. Reusing an ID for a different action returns 409.',
   'GET  /categories                      -> income and expense category names, plus kinds (income categories are "income")',
   'POST /categories   {name, type, kind?} -> add a category; type is "income" or "expense". kind (expense only) is "spending", "savings" or "excluded"',
@@ -988,6 +990,10 @@ async function period(db: any, userId: string, q: URLSearchParams, report = fals
     fetchCategoryKinds(db, userId), walletSnapshot(db, userId, false, today), readSettingJson(db, userId, 'paycheck_plan')
   ])
   const plan = paycheckFlow(snap.wallets, snap.txs, today, prefs)
+  const mariPrefs = plan ? await fetchAll(() => db.from('settings').select('id,key,value',{count:'exact'})
+    .eq('user_id',userId).like('key','mari:%')) : []
+  const mari = plan && mariSavings(snap.wallets, snap.txs, snap.transfers, today,
+    Object.fromEntries(mariPrefs.map(row=>[row.key,row.value])))
   const within = (t: any) => dayOf(t.date) >= start && dayOf(t.date) < end
   const {rows: allRows, paydays, mode} = await reportingPlan(db, userId, snap.accounts, snap.txs, snap.transfers, today)
   const rows = allRows.filter(within)
@@ -996,7 +1002,11 @@ async function period(db: any, userId: string, q: URLSearchParams, report = fals
   const common = {
     month,
     ...(plan ? { paycheck_plan: {
-      ...plan, voo_mode: mode, voo_per_paycheck_usd: mode === 'manual' ? null : plan.voo_per_paycheck_usd,
+      ...plan, mari_savings: mari && {
+        main: mari.main, saved: mari.saved, target: mari.target, available: mari.available,
+        main_used: mari.main_used, current: mari.current, month: mari.months.find(m=>m.start===month) ?? null
+      },
+      voo_mode: mode, voo_per_paycheck_usd: mode === 'manual' ? null : plan.voo_per_paycheck_usd,
       allocations: paydays.filter(within).map(p => ({
         date: p.date, automatic: p.automatic, usd: p.original_amount, php: p.expense, fx_rate: p.fx_rate
       }))

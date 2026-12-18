@@ -1,9 +1,10 @@
 import { Link } from 'react-router-dom'
+import MariSavings from './MariSavings'
 import { formatMoney } from '../lib/ledger'
 
 const usd = amount => formatMoney(amount, 'USD')
 
-export default function PaycheckPanel({ plan, payday }) {
+export default function PaycheckPanel({ plan, payday, ...props }) {
   return (
     <section aria-label="Current balances" className="card space-y-4 text-sm">
       <h2 className="font-semibold">Today · {plan.as_of}</h2>
@@ -20,7 +21,7 @@ export default function PaycheckPanel({ plan, payday }) {
         <div className="space-y-1">
           <h3 className="font-medium">MariBank · Buffer savings</h3>
           <p className="text-xl font-semibold tabular-nums">{formatMoney(plan.buffer_php)}</p>
-          <p>Free transfers to Maya and GCash</p>
+          {props.mari?.current && <p className="text-emerald-700 dark:text-emerald-400">{formatMoney(props.mari.available)} available buffer</p>}
           {plan.gcash_php != null && <p>GCash · {formatMoney(plan.gcash_php)}</p>}
         </div>
         <div className="space-y-1">
@@ -34,6 +35,7 @@ export default function PaycheckPanel({ plan, payday }) {
             : 'Check that at least $200 remains after conversion before funding GoTrade.'}</p>
         </div>
       </div>
+      {props.mari ? <MariSavings {...props} /> : <p>Could not verify the MariBank split. <button onClick={props.reload} className="underline">Refresh balances</button></p>}
     </section>
   )
 }

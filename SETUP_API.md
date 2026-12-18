@@ -219,6 +219,17 @@ When paycheck_plan is present, Maya is the main spending wallet (paycheck_plan.m
 
 The summary and report include the current plan when active MariBank and Maya PHP wallets and Wise USD are present. Specify the wallet explicitly. Maya spending uses a 14-day period starting on the latest Wise USD Salary date in Manila. The two-week target is editable on Budget. Check the Wise USD balance after conversion against the $200 GoTrade threshold. A new Wise USD to Wise PHP conversion uses the executed rate. For separately booked fees, send the net conversion amounts and omit the transfer fee.
 
+### MariBank savings
+
+In summary and report, `paycheck_plan.buffer_php` remains the full MariBank balance.
+Use `paycheck_plan.mari_savings.available` for the current available buffer.
+The split includes `main`, `saved`, `target`, `main_used`, the current paycheck
+and the requested month. A missing split means the balance could not be verified.
+The first Wise PHP deposit following a Wise USD salary starts a cycle.
+Use Dashboard to correct the cycle or set a custom target. Later withdrawals
+use available money first, then current savings, then main savings.
+The split is a view of one wallet. Never post an additional expense or transfer.
+
 ### Monthly allocations
 
 After deploying this API, read `left` for the dashboard remainder and `breakdown.spending` for ordinary purchases. `expenses` includes savings and adjustments. `paycheck_plan.allocations` gives per-date USD amounts and PHP values for the requested month. The wallet figures and `voo_mode` reflect today in Manila. A manual amount overrides that date's mode, including zero.

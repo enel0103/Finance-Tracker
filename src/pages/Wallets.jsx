@@ -1,4 +1,6 @@
 import { isHubTransfer, paycheckWallets, wiseRate } from '../../supabase/functions/_shared/paycheck.ts'
+import { useLedger } from '../lib/useLedger'
+import { BufferWarning } from '../components/MariSavings'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeftRight, Check, Pencil, Plus, Scale, Wallet, X } from 'lucide-react'
 import { supabase } from '../lib/supabase'
@@ -430,6 +432,13 @@ function WalletForm({ userId, initial, onSave, onToggleActive, onCancel }) {
   )
 }
 
+function MariTransferPreview({userId, wallet, date, amount}) {
+  const {mari,today,error,loading,refreshing} = useLedger(userId)
+  if (loading || refreshing) return <p className="col-span-full text-xs">Checking MariBank savings…</p>
+  if (error || !mari) return <p className="col-span-full text-xs">Could not verify the MariBank buffer.</p>
+  return <BufferWarning mari={mari} today={today} date={date} wallet={wallet} amount={amount}/>
+}
+
 function TransferForm({ userId, wallets, rates, initial, onSaved, onCancel, loading, loadError }) {
   const active = wallets.filter((w) => w.is_active)
   // A retry of an uncertain write reuses the same primary key.
@@ -657,6 +666,8 @@ function TransferForm({ userId, wallets, rates, initial, onSaved, onCancel, load
           <label htmlFor="transfer-date" className="label">Date</label>
           <input id="transfer-date" type="date" required min={earliest} className="input" value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
+        {!initial && roles && fromId===roles.hub.id && <MariTransferPreview userId={userId}
+          wallet={fromId} amount={sent} date={date}/>}
         {hubTransfer && !planAction && (
           <p className="sm:col-span-2 text-sm text-slate-500">
             {fromW.id === roles.hub.id ? 'MariBank top-up. Leave the fee at zero for a free transfer.' : 'Funds move into your buffer savings at MariBank.'}
